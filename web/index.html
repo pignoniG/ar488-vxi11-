@@ -485,10 +485,10 @@ async function liveRun() {
   let d;
   try { d = await api(`/api/jobs/${JSEL}/runs/${encodeURIComponent(JRUN)}/data?offset=${off}`); } catch (e) { return; }
   if (!JDATA || !off) JDATA = {columns:d.columns, rows:d.rows, offset:d.offset};
-  JDATA.notes = d.notes || [];
-  drawNotes();
   else if (d.rows.length) { JDATA.rows = JDATA.rows.concat(d.rows).slice(-100000); JDATA.offset = d.offset; }
   else JDATA.offset = d.offset;
+  JDATA.notes = d.notes || [];
+  drawNotes();
   const cols = JDATA.columns;
   if (cols.length && (!JX || !cols.includes(JX))) {
     JX = cols.find(c => /^(time|timestamp|elapsed)/i.test(c)) || cols[0];
