@@ -82,12 +82,12 @@ const ICON = {
  dashboard:'M4 4h6v8H4zM14 4h6v5h-6zM14 13h6v7h-6zM4 16h6v4H4z',
  instruments:'M5 7h14v10H5zM9 17v3M15 17v3M8 11h3M8 13h5',
  console:'M5 7l4 4-4 4M11 16h8',
- logger:'M4 19h16M5 15l4-5 4 3 6-7',
+ jobs:'M4 19h16M5 15l4-5 4 3 6-7M17 4v4M15 6h4',
  traffic:'M4 12h4l2-6 4 12 2-6h4',
  clients:'M8 11a3 3 0 100-6 3 3 0 000 6zM3 20c0-3 2-5 5-5s5 2 5 5M16 11a3 3 0 100-6M18 15c2 .5 3 2.5 3 5',
  settings:'M12 9a3 3 0 100 6 3 3 0 000-6zM12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1',
  system:'M4 5h16v10H4zM9 19h6M12 15v4'};
-const PAGES = [["dashboard","Dashboard"],["instruments","Instruments"],["console","Console"],["logger","Logger"],
+const PAGES = [["dashboard","Dashboard"],["instruments","Instruments"],["console","Console"],["jobs","Jobs"],
  ["traffic","Traffic"],["clients","Clients"],["settings","Settings"],["system","System"]];
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -274,96 +274,350 @@ async function cio(op) {
   if (op === "query" || op === "write") $("#c-cmd").select();
 }
 
-/* ---------------- logger ---------------- */
-let LJOBS = [], LSEL = null, LPTS = [], LSINCE = 0, LWIN = 3600;
-PAGES_RENDER.logger = {
+/* ---------------- jobs ---------------- */
+let JOBS = [], JINFO = {}, JSEL = null, JRUNS = [], JRUN = null, JDATA = null, JWIN = 0, JX = null, JY = null, JTAB = "jobs";
+let SCRIPTS = [], SCRIPT_DESC = {};
+const UNITS = [["s", 1], ["min", 60], ["h", 3600], ["d", 86400]];
+const splitDur = s => { s = +s || 0; for (const [u, f] of [...UNITS].reverse()) if (s && s % f === 0) return [s / f, u]; return [s, "s"]; };
+const joinDur = (v, u) => (+v || 0) * UNITS.find(x => x[0] === u)[1];
+const durSel = (id, s) => { const [v, u] = splitDur(s); return `<div class="bar" style="gap:4px;flex-wrap:nowrap"><input id="${id}" type="number" min="0" step="any" value="${v || ""}" style="width:90px"><select id="${id}-u">${UNITS.map(([k]) => `<option${k === u ? " selected" : ""}>${k}</option>`).join("")}</select></div>`; };
+const durVal = id => joinDur($("#" + id).value, $("#" + id + "-u").value);
+const localDT = t => { if (!t) return ""; const d = new Date(t * 1000); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16); };
+const fromDT = v => v ? new Date(v).getTime() / 1000 : 0;
+const when = t => { const d = new Date(t * 1000), now = new Date();
+  return d.toDateString() === now.toDateString() ? hms(t).slice(0, 5) : d.toLocaleString([], {month:"short", day:"numeric", hour:"2-digit", minute:"2-digit", hour12:false}); };
+const durShort = s => { s = Math.round(s); const parts = [[86400, "d"], [3600, "h"], [60, "min"], [1, "s"]].map(([f, u]) => [Math.floor(s / f) % ({d:1e9, h:24, min:60, s:60}[u]), u]).filter(([v]) => v);
+  return parts.slice(0, 2).map(([v, u]) => `${v} ${u}`).join(" ") || "0 s"; };
+const kb = n => n < 1024 ? `${n} B` : n < 1048576 ? `${(n/1024).toFixed(0)} kB` : `${(n/1048576).toFixed(1)} MB`;
+
+function jobState(j) {
+  if (j.stopping) return '<span class="pill warn">stopping</span>';
+  if (j.running) return '<span class="pill ok">running</span>';
+  if (j.active && j.retry_at) return `<span class="pill warn" title="${esc(j.run_info && j.run_info.reason)}">retry at ${when(j.retry_at)}</span>`;
+  if (j.active && j.next_start) return `<span class="pill acc">starts ${when(j.next_start)}</span>`;
+  const st = j.run_info && j.run_info.status;
+  return st === "failed" ? '<span class="pill bad">failed</span>' : st === "finished" ? '<span class="pill">finished</span>' : '<span class="pill">stopped</span>';
+}
+function schedText(j) {
+  const p = [];
+  p.push(j.start_at ? `start ${when(j.start_at)}` : "start by hand");
+  if (j.repeat_s) p.push(`every ${durShort(j.repeat_s)}`);
+  if (j.stop_after_s) p.push(`for ${durShort(j.stop_after_s)}`);
+  if (j.stop_at) p.push(`until ${when(j.stop_at)}`);
+  return p.join(", ");
+}
+function jobWhat(j) {
+  return j.kind === "logger" ? `<span class="mono">${esc(j.resource)} · ${esc(j.query)}</span> every ${j.interval_s} s`
+    : `<span class="mono">${esc((j.script || "").replace(/^(builtin|user)\//, ""))}</span>`;
+}
+
+PAGES_RENDER.jobs = {
   async render() {
-    $("#page").innerHTML = needLogin() + `<div class="card tw"><div class="bar" style="justify-content:space-between;margin-bottom:6px"><h2 style="margin:0">Logging jobs</h2><button onclick="editJob()">New job</button></div>
-      <table><thead><tr><th>Name</th><th>Instrument</th><th>Query</th><th>Every</th><th>Status</th><th>Points</th><th></th></tr></thead><tbody id="ltab"></tbody></table></div>
-      <div class="card hide" id="ledit" style="margin-top:12px"></div>
-      <div class="card" style="margin-top:12px"><div class="bar" style="justify-content:space-between"><h2 style="margin:0" id="lname">Chart</h2>
-      <div class="bar"><select id="lwin" onchange="LWIN=+this.value;drawChart()"><option value="600">10 min</option><option value="3600" selected>1 hour</option><option value="21600">6 hours</option><option value="86400">1 day</option><option value="0">all</option></select></div></div>
-      <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(110px,1fr));margin:10px 0" id="lstats"></div><canvas id="chart"></canvas><div class="mut" id="lfoot"></div></div>`;
-    $("#lwin").value = String(LWIN);
-    await this.live(true);
+    $("#page").innerHTML = needLogin() + `<div class="tabs"><button id="jt-jobs" onclick="jobTab('jobs')">Jobs</button><button id="jt-scripts" onclick="jobTab('scripts')">Scripts</button></div><div id="jpage"></div>`;
+    await jobTab(JTAB);
   },
-  async live(first) {
-    try { LJOBS = (await api("/api/logger")).jobs; } catch (e) { return; }
-    if (document.activeElement && document.activeElement.closest && document.activeElement.closest("#ledit")) return;
-    $("#ltab").innerHTML = LJOBS.map(j => `<tr style="${j.id === LSEL ? "background:var(--soft)" : ""}"><td><a href="javascript:selJob('${j.id}')">${esc(j.name)}</a></td><td class="mono">${esc(j.resource)}</td><td class="mono">${esc(j.query)}</td><td>${j.interval_s} s</td>
-      <td>${j.running ? '<span class="pill ok">running</span>' : '<span class="pill">stopped</span>'}${j.errors ? ` <span class="pill warn" title="${esc(j.last_error)}">${j.errors} errors</span>` : ""}<div class="mut">${esc(j.last_reply || j.last_error)}</div></td>
-      <td>${j.count}<div class="mut">${(j.csv_bytes/1024).toFixed(0)} kB CSV</div></td>
-      <td><div class="bar" style="gap:4px;justify-content:flex-end">${j.running ? `<button class="sm" onclick="jobAct('${j.id}','stop')">Stop</button>` : `<button class="sm" onclick="jobAct('${j.id}','start')">Start</button>`}
-      <a class="btn sm" style="font-size:12px;padding:2px 8px;text-decoration:none" href="/api/logger/${j.id}/csv">CSV</a><button class="sm" onclick="editJob('${j.id}')">Edit</button></div></td></tr>`).join("")
-      || '<tr><td colspan="7" class="mut">No jobs yet. A job sends a query at a fixed interval and records the first number in each reply.</td></tr>';
-    if (first && !LSEL && LJOBS.length) LSEL = LJOBS[0].id, LPTS = [], LSINCE = 0;
-    if (LSEL) {
-      try { const d = await api(`/api/logger/${LSEL}/data?since=${LSINCE}`); if (d.points.length) { LPTS = LPTS.concat(d.points).slice(-20000); LSINCE = LPTS[LPTS.length-1][0]; } } catch (e) {}
-      drawChart();
-    }
+  async live() {
+    if (JTAB !== "jobs") return;
+    try { const d = await api("/api/jobs"); JOBS = d.jobs; JINFO = d; } catch (e) { return; }
+    if (!(document.activeElement && document.activeElement.closest && document.activeElement.closest("#jedit"))) drawJobs();
+    await liveRun();
   }
 };
-function selJob(id) { LSEL = id; LPTS = []; LSINCE = 0; PAGES_RENDER.logger.live(); }
-async function jobAct(id, a) { await act(() => api(`/api/logger/${id}/${a}`, {}), a === "start" ? "Started" : a === "stop" ? "Stopped" : "Done"); PAGES_RENDER.logger.live(); }
-function editJob(id) {
-  const j = LJOBS.find(x => x.id === id) || {name:"", resource:(allInst()[0] || {}).key || "", setup:"", query:"", interval_s:1, timeout_s:5};
-  const el = $("#ledit"); el.classList.remove("hide");
+async function jobTab(t) {
+  JTAB = t;
+  ["jobs", "scripts"].forEach(k => $("#jt-" + k).classList.toggle("pri", k === t));
+  if (t === "scripts") return renderScripts();
+  $("#jpage").innerHTML = `<div class="card tw"><div class="bar" style="justify-content:space-between;margin-bottom:6px"><h2 style="margin:0">Jobs</h2><button onclick="editJob()">New job</button></div>
+    <table><thead><tr><th>Name</th><th>What</th><th>Schedule</th><th>Status</th><th>Current run</th><th></th></tr></thead><tbody id="jtab"></tbody></table><div class="mut" id="jfoot" style="margin-top:6px"></div></div>
+    <div class="card hide" id="jedit" style="margin-top:12px"></div>
+    <div class="card" id="jres" style="margin-top:12px"></div>`;
+  try { SCRIPTS = (await api("/api/scripts")).scripts; } catch (e) {}
+  await PAGES_RENDER.jobs.live();
+  if (!JSEL && JOBS.length) selJob(JOBS[0].id);
+  else if (JSEL) loadRuns();
+}
+function drawJobs() {
+  const t = $("#jtab"); if (!t) return;
+  t.innerHTML = JOBS.map(j => {
+    const r = j.run_info || {}, prog = j.progress && j.progress.progress > 0 && j.running ? ` · ${j.progress.progress.toFixed(0)} %` : "";
+    const cur = r.id ? `${r.started ? when(r.started) : r.id}${j.data_bytes ? " · " + kb(j.data_bytes) : ""}${prog}${j.kind === "logger" && j.running ? ` · ${j.count} pts` : ""}` : "–";
+    const err = j.errors ? ` <span class="pill warn" title="${esc(j.last_error)}">${j.errors} errors</span>` : "";
+    const msg = (j.progress && j.running && j.progress.message) || (j.kind === "logger" && j.running ? j.last_reply : "") || (!j.running && r.reason) || "";
+    return `<tr style="${j.id === JSEL ? "background:var(--soft)" : ""}"><td><a href="javascript:selJob('${j.id}')">${esc(j.name)}</a></td><td>${jobWhat(j)}</td><td class="mut">${esc(schedText(j))}</td>
+      <td>${jobState(j)}${err}<div class="mut">${esc(msg)}</div></td><td class="mut">${cur}</td>
+      <td><div class="bar" style="gap:4px;justify-content:flex-end">${j.active || j.running ? `<button class="sm" onclick="jobAct('${j.id}','stop')">Stop</button>` : `<button class="sm" onclick="jobAct('${j.id}','start')">${j.start_at && j.start_at > S.now ? "Arm" : "Start"}</button>`}
+      <button class="sm" onclick="editJob('${j.id}')">Edit</button></div></td></tr>`; }).join("")
+    || '<tr><td colspan="6" class="mut">No jobs yet. A job logs an instrument, or runs a script or pymeasure procedure, on its own: on a schedule, and again after a reboot.</td></tr>';
+  $("#jfoot").innerHTML = JINFO.python ? `Scripts run with ${esc(JINFO.python)}${JINFO.pymeasure ? ` · pymeasure ${esc(JINFO.pymeasure)}` : ""}` : `<span class="err">No python with pymeasure found: only query loggers can run. Re-run install.sh.</span>`;
+}
+async function jobAct(id, a) {
+  if (a === "delete" && !confirm("Delete this job and all its runs and data?")) return;
+  const r = await act(() => api(`/api/jobs/${id}/${a}`, {}), {start:"Started", stop:"Stopping…", delete:"Deleted"}[a]);
+  if (r && a === "delete") { $("#jedit").classList.add("hide"); if (JSEL === id) JSEL = null, $("#jres").innerHTML = ""; }
+  await PAGES_RENDER.jobs.live();
+  if (r && a === "start" && JSEL === id) setTimeout(loadRuns, 1500);
+}
+
+/* job editor */
+async function editJob(id) {
+  const j = JOBS.find(x => x.id === id) || {kind:"logger", name:"", resource:(allInst()[0] || {}).key || "", setup:"", query:"", interval_s:1, timeout_s:5,
+    script:(SCRIPTS[0] || {}).ref || "", params:{}, start_at:0, stop_at:0, repeat_s:0, stop_after_s:0, on_boot:"resume", on_error:"retry", retry_delay_s:30, max_retries:10, notes:""};
+  const el = $("#jedit"); el.classList.remove("hide");
   const opts = allInst().map(i => `<option value="${esc(i.aliases[0] || i.key)}">${esc(i.key)}${i.aliases.length ? " · " + esc(i.aliases[0]) : ""}</option>`).join("");
-  el.innerHTML = `<h2>${id ? "Edit job" : "New job"}</h2><div class="form">
-   <label class="f">Name<input id="j-name" value="${esc(j.name)}" placeholder="K2000 DC volts"></label>
-   <label class="f">Instrument<input id="j-res" list="j-list" value="${esc(j.resource)}"><datalist id="j-list">${opts}</datalist></label>
-   <label class="f">Setup, sent once at start<input id="j-setup" class="mono" value="${esc(j.setup)}" placeholder=":SENS:FUNC 'VOLT:DC'"></label>
-   <label class="f">Query, every interval<input id="j-query" class="mono" value="${esc(j.query)}" placeholder=":FETCH?"></label>
-   <label class="f">Interval (s)<input id="j-int" type="number" min="0.2" step="0.1" value="${j.interval_s}"></label>
-   <label class="f">Timeout (s)<input id="j-tmo" type="number" min="0.1" step="0.1" value="${j.timeout_s}"></label></div>
-   <div class="mut" style="margin-top:6px">Each reply's first number is logged; the full reply goes into the CSV. Keithley 2000: query <span class="mono">:FETCH?</span> (<span class="mono">READ?</span> gives error -213 while it measures continuously). HP 3456A: setup <span class="mono">H F1 R1 T4</span>, query <span class="mono">T3</span>.</div>
+  el.innerHTML = `<h2>${id ? "Edit job" : "New job"}</h2>
+   <div class="form"><label class="f">Name<input id="j-name" value="${esc(j.name)}" placeholder="Reference drift"></label>
+   <label class="f">Type<select id="j-kind" onchange="jobKind()"><option value="logger"${j.kind === "logger" ? " selected" : ""}>Query logger</option><option value="script"${j.kind === "script" ? " selected" : ""}>Script or procedure</option></select></label></div>
+   <div id="j-logger" style="margin-top:10px"><div class="form">
+    <label class="f">Instrument<input id="j-res" list="j-list" value="${esc(j.resource || "")}"><datalist id="j-list">${opts}</datalist></label>
+    <label class="f">Setup, sent at each start<input id="j-setup" class="mono" value="${esc(j.setup || "")}" placeholder=":SENS:FUNC 'VOLT:DC'"></label>
+    <label class="f">Query, every interval<input id="j-query" class="mono" value="${esc(j.query || "")}" placeholder=":FETCH?"></label>
+    <label class="f">Interval (s)<input id="j-int" type="number" min="0.2" step="0.1" value="${j.interval_s || 1}"></label>
+    <label class="f">Timeout (s)<input id="j-tmo" type="number" min="0.1" step="0.1" value="${j.timeout_s || 5}"></label></div>
+    <div class="mut" style="margin-top:6px">The first number of each reply is logged; the full reply goes into the CSV. Keithley 2000: query <span class="mono">:FETCH?</span> (<span class="mono">READ?</span> gives error -213 while it measures continuously). HP 3456A: setup <span class="mono">H F1 R1 T4</span>, query <span class="mono">T3</span>.</div></div>
+   <div id="j-script" style="margin-top:10px"><div class="form"><label class="f">Script<select id="j-scr" onchange="jobParams()">${SCRIPTS.map(s => `<option value="${esc(s.ref)}"${s.ref === j.script ? " selected" : ""}>${esc(s.name)}${s.builtin ? "" : " (yours)"}</option>`).join("")}</select></label></div>
+    <div class="mut" id="j-doc" style="margin:6px 0"></div><div class="form" id="j-params"></div></div>
+   <h2 style="margin-top:14px">Schedule</h2><div class="form">
+    <label class="f">Start<input id="j-start" type="datetime-local" value="${localDT(j.start_at)}"></label>
+    <label class="f">Repeat every (empty: once)${durSel("j-rep", j.repeat_s)}</label>
+    <label class="f">Stop each run after (empty: when it ends)${durSel("j-for", j.stop_after_s)}</label>
+    <label class="f">Stop for good at<input id="j-stop" type="datetime-local" value="${localDT(j.stop_at)}"></label>
+    <label class="f">After a reboot or restart<select id="j-boot"><option value="resume">continue the run</option><option value="new">start a new run</option><option value="stop">stay stopped</option></select></label>
+    <label class="f">If it fails<select id="j-err"><option value="retry">retry</option><option value="stop">stop</option></select></label>
+    <label class="f">Retry after (s)<input id="j-rdel" type="number" min="1" value="${j.retry_delay_s}"></label>
+    <label class="f">Retries in a row<input id="j-rmax" type="number" min="0" value="${j.max_retries}"></label></div>
+   <div class="mut" style="margin-top:6px">Empty start: when you press Start. A job with a start time waits for it once armed. Changes apply from the next run.</div>
+   <label class="f" style="margin-top:10px">Notes<textarea id="j-notes" rows="2">${esc(j.notes || "")}</textarea></label>
    <div class="bar" style="margin-top:10px"><button class="pri" onclick="saveJob('${id || ""}', true)">Save and start</button><button onclick="saveJob('${id || ""}', false)">Save</button>
-   ${id ? `<button onclick="if(confirm('Delete the recorded data of this job?'))jobAct('${id}','clear')">Clear data</button><button class="danger" onclick="if(confirm('Delete this job and its data?')){jobAct('${id}','delete');$('#ledit').classList.add('hide')}">Delete</button>` : ""}
-   <button onclick="$('#ledit').classList.add('hide')">Close</button></div>`;
+   ${id ? `<button class="danger" onclick="jobAct('${id}','delete')">Delete</button>` : ""}<button onclick="$('#jedit').classList.add('hide')">Close</button></div>`;
+  $("#j-boot").value = j.on_boot; $("#j-err").value = j.on_error;
+  el.dataset.params = JSON.stringify(j.params || {});
+  jobKind();
   el.scrollIntoView({behavior:"smooth", block:"nearest"});
 }
-async function saveJob(id, start) {
-  const r = await act(() => api("/api/logger/save", {id, name:$("#j-name").value, resource:$("#j-res").value, setup:$("#j-setup").value,
-    query:$("#j-query").value, interval_s:+$("#j-int").value, timeout_s:+$("#j-tmo").value, enabled:start}), "Saved");
-  if (r) { $("#ledit").classList.add("hide"); LSEL = r.id; LPTS = []; LSINCE = 0; PAGES_RENDER.logger.live(); }
+function jobKind() {
+  const k = $("#j-kind").value;
+  $("#j-logger").classList.toggle("hide", k !== "logger");
+  $("#j-script").classList.toggle("hide", k !== "script");
+  if (k === "script") jobParams();
 }
-function fmt(v) { if (v == null || !isFinite(v)) return "–"; const a = Math.abs(v);
-  return a !== 0 && (a < 1e-3 || a >= 1e6) ? v.toExponential(4) : (+v.toPrecision(7)).toString(); }
-function drawChart() {
-  const c = $("#chart"); if (!c) return;
-  const j = LJOBS.find(x => x.id === LSEL);
-  $("#lname").textContent = j ? j.name : "Chart";
-  const now = Date.now()/1000, from = LWIN ? now - LWIN : 0;
-  const pts = LPTS.filter(p => p[0] >= from && p[1] != null);
-  const vals = pts.map(p => p[1]);
-  const n = vals.length, mean = n ? vals.reduce((a,b) => a+b, 0)/n : null;
-  const sd = n > 1 ? Math.sqrt(vals.reduce((a,b) => a + (b-mean)**2, 0)/(n-1)) : null;
+async function jobParams() {
+  const ref = $("#j-scr").value, box = $("#j-params");
+  if (!ref) { box.innerHTML = '<span class="mut">No scripts yet: add one on the Scripts tab.</span>'; return; }
+  box.innerHTML = '<span class="mut">Reading the script…</span>';
+  let d = SCRIPT_DESC[ref];
+  if (!d) { try { d = SCRIPT_DESC[ref] = await api(`/api/scripts/${ref}/describe`); } catch (e) { d = {error: e.message}; } }
+  if ($("#j-scr").value !== ref) return;
+  if (d.error) { box.innerHTML = `<span class="err">${esc(d.error)}</span>`; $("#j-doc").textContent = ""; return; }
+  const saved = JSON.parse($("#jedit").dataset.params || "{}");
+  $("#j-doc").textContent = (d.kind === "procedure" ? `pymeasure procedure ${d.class}. ` : "") + (d.doc || "");
+  box.innerHTML = d.parameters.map(p => {
+    const v = saved[p.name] ?? p.default, lab = `${esc(p.label)}${p.units ? ` (${esc(p.units)})` : ""}`, id = `jp-${p.name}`;
+    if (p.type === "bool") return `<label class="f">${lab}<select id="${id}" data-t="bool"><option value="1"${v ? " selected" : ""}>yes</option><option value="0"${v ? "" : " selected"}>no</option></select></label>`;
+    if (p.type === "choice") return `<label class="f">${lab}<select id="${id}" data-t="choice">${p.choices.map(c => `<option${String(c) === String(v) ? " selected" : ""}>${esc(c)}</option>`).join("")}</select></label>`;
+    if (p.type === "int" || p.type === "float") return `<label class="f">${lab}<input id="${id}" data-t="${p.type}" type="number" step="any" value="${esc(v)}"${p.min != null ? ` min="${p.min}"` : ""}${p.max != null ? ` max="${p.max}"` : ""}></label>`;
+    if (String(v ?? "").includes("\n")) return `<label class="f" style="grid-column:1/-1">${lab}<textarea id="${id}" data-t="str" rows="${String(v).split("\n").length + 1}" class="mono">${esc(v)}</textarea></label>`;
+    return `<label class="f">${lab}<input id="${id}" data-t="str" value="${esc(v ?? "")}"></label>`;
+  }).join("") || '<span class="mut">No parameters.</span>';
+}
+function readParams() {
+  const out = {};
+  document.querySelectorAll("#j-params [id^=jp-]").forEach(el => {
+    const k = el.id.slice(3), t = el.dataset.t;
+    out[k] = t === "bool" ? el.value === "1" : t === "int" ? parseInt(el.value, 10) : t === "float" ? parseFloat(el.value) : el.value;
+  });
+  return out;
+}
+async function saveJob(id, start) {
+  const kind = $("#j-kind").value;
+  const body = {id, start, kind, name:$("#j-name").value, notes:$("#j-notes").value,
+    start_at:fromDT($("#j-start").value), stop_at:fromDT($("#j-stop").value), repeat_s:durVal("j-rep"), stop_after_s:durVal("j-for"),
+    on_boot:$("#j-boot").value, on_error:$("#j-err").value, retry_delay_s:+$("#j-rdel").value, max_retries:+$("#j-rmax").value};
+  if (kind === "logger") Object.assign(body, {resource:$("#j-res").value, setup:$("#j-setup").value, query:$("#j-query").value, interval_s:+$("#j-int").value, timeout_s:+$("#j-tmo").value});
+  else Object.assign(body, {script:$("#j-scr").value, params:readParams(), procedure:(SCRIPT_DESC[$("#j-scr").value] || {}).class || ""});
+  const r = await act(() => api("/api/jobs/save", body), start ? "Saved and started" : "Saved");
+  if (r) { $("#jedit").classList.add("hide"); await PAGES_RENDER.jobs.live(); selJob(r.id); }
+}
+
+/* results */
+async function selJob(id) {
+  JSEL = id; JRUN = null; JDATA = null; JX = JY = null;
+  drawJobs();
+  await loadRuns();
+}
+async function loadRuns() {
+  if (!JSEL) return;
+  try { JRUNS = (await api(`/api/jobs/${JSEL}/runs`)).runs; } catch (e) { JRUNS = []; }
+  const j = JOBS.find(x => x.id === JSEL);
+  if (!JRUN || !JRUNS.find(r => r.id === JRUN)) JRUN = (j && j.run && JRUNS.find(r => r.id === j.run)) ? j.run : (JRUNS[0] || {}).id || null;
+  $("#jres").innerHTML = `<div class="bar" style="justify-content:space-between"><h2 style="margin:0">${esc(j ? j.name : "")}: results</h2>
+    <div class="bar"><select id="jrun" onchange="JRUN=this.value;JDATA=null;showRun()">${JRUNS.map(r => `<option value="${esc(r.id)}">${esc(r.started ? new Date(r.started*1000).toLocaleString([], {hour12:false}) : r.id)} · ${esc(r.status)} · ${kb(r.data_bytes)}</option>`).join("")}</select>
+    <select id="jx" onchange="JX=this.value;drawRun()"></select><select id="jy" onchange="JY=this.value;drawRun()"></select>
+    <select id="jwin" onchange="JWIN=+this.value;drawRun()"><option value="0">all</option><option value="600">10 min</option><option value="3600">1 hour</option><option value="21600">6 hours</option><option value="86400">1 day</option></select></div></div>
+    <div id="jrunbody">${JRUNS.length ? "" : '<div class="mut" style="margin-top:8px">No runs yet.</div>'}</div>`;
+  if (JRUN) { $("#jrun").value = JRUN; $("#jwin").value = String(JWIN); await showRun(); }
+}
+async function showRun() {
+  const r = JRUNS.find(x => x.id === JRUN); if (!r) return;
+  let files = [];
+  try { files = (await api(`/api/jobs/${JSEL}/runs/${JRUN}/files`)).files; } catch (e) {}
+  const res = (r.resumes || []).map(x => `${when(x.t)} (${esc(x.why)})`).join(", ");
+  $("#jrunbody").innerHTML = `<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(110px,1fr));margin:10px 0" id="jstats"></div><canvas id="jchart"></canvas>
+    <div class="mut" style="margin-top:4px">${r.started ? `Started ${new Date(r.started*1000).toLocaleString([], {hour12:false})}` : ""}${r.ended ? ` · ended ${new Date(r.ended*1000).toLocaleString([], {hour12:false})}` : ""} · ${esc(r.status)}${r.reason ? ": " + esc(r.reason) : ""}${res ? ` · resumed ${res}` : ""}</div>
+    <div class="bar" style="margin-top:8px">${files.map(f => `<a class="btn sm" style="font-size:12px;padding:2px 8px;text-decoration:none" href="/api/jobs/${JSEL}/runs/${encodeURIComponent(JRUN)}/file/${f.name.split("/").map(encodeURIComponent).join("/")}">${esc(f.name)} · ${kb(f.bytes)}</a>`).join("")}
+    <button class="sm" onclick="showLog()">Output log</button><button class="sm danger" onclick="delRun()">Delete run</button></div>
+    <pre class="log consolelog hide" id="jlog" style="margin-top:8px"></pre>`;
+  JDATA = null;
+  await liveRun();
+}
+async function liveRun() {
+  if (!JSEL || !JRUN || !$("#jchart")) return;
+  const off = JDATA ? JDATA.offset : 0;
+  let d;
+  try { d = await api(`/api/jobs/${JSEL}/runs/${encodeURIComponent(JRUN)}/data?offset=${off}`); } catch (e) { return; }
+  if (!JDATA || !off) JDATA = {columns:d.columns, rows:d.rows, offset:d.offset};
+  else if (d.rows.length) { JDATA.rows = JDATA.rows.concat(d.rows).slice(-100000); JDATA.offset = d.offset; }
+  else JDATA.offset = d.offset;
+  const cols = JDATA.columns;
+  if (cols.length && (!JX || !cols.includes(JX))) {
+    JX = cols.find(c => /^(time|timestamp|elapsed)/i.test(c)) || cols[0];
+    JY = cols.find(c => c !== JX && !/^(time|elapsed|local_time|reply)/i.test(c) && JDATA.rows.some(r => r[cols.indexOf(c)] != null)) || cols.find(c => c !== JX) || cols[0];
+  }
+  const opt = c => `<option>${esc(c)}</option>`;
+  if ($("#jx").dataset.cols !== cols.join("\u0001")) {
+    $("#jx").innerHTML = cols.map(opt).join(""); $("#jy").innerHTML = cols.map(opt).join("");
+    $("#jx").dataset.cols = cols.join("\u0001");
+  }
+  $("#jx").value = JX; $("#jy").value = JY;
+  drawRun();
+  const lg = $("#jlog");
+  if (lg && !lg.classList.contains("hide")) showLog(true);
+}
+async function showLog(refresh) {
+  const el = $("#jlog");
+  if (!refresh && !el.classList.contains("hide")) { el.classList.add("hide"); return; }
+  try { const d = await api(`/api/jobs/${JSEL}/runs/${encodeURIComponent(JRUN)}/log`);
+    const atEnd = el.scrollTop + el.clientHeight >= el.scrollHeight - 4;
+    el.textContent = d.log || "(empty)"; el.classList.remove("hide"); if (atEnd || !refresh) el.scrollTop = el.scrollHeight; } catch (e) {}
+}
+async function delRun() {
+  if (!confirm("Delete this run and its data?")) return;
+  if (await act(() => api(`/api/jobs/${JSEL}/runs/${encodeURIComponent(JRUN)}/delete`, {}), "Deleted")) { JRUN = null; await loadRuns(); }
+}
+function drawRun() {
+  const c = $("#jchart"); if (!c || !JDATA) return;
+  const xi = JDATA.columns.indexOf(JX), yi = JDATA.columns.indexOf(JY);
+  let pts = xi < 0 || yi < 0 ? [] : JDATA.rows.filter(r => r[xi] != null && r[yi] != null).map(r => [r[xi], r[yi]]);
+  const isTime = pts.length > 0 && pts[0][0] > 1e9 && /time/i.test(JX);
+  if (isTime && JWIN) { const from = Date.now()/1000 - JWIN; pts = pts.filter(p => p[0] >= from); }
+  const vals = pts.map(p => p[1]), n = vals.length;
+  const mean = n ? vals.reduce((a,b) => a+b, 0)/n : null, sd = n > 1 ? Math.sqrt(vals.reduce((a,b) => a + (b-mean)**2, 0)/(n-1)) : null;
   const mn = n ? Math.min(...vals) : null, mx = n ? Math.max(...vals) : null;
-  $("#lstats").innerHTML = [["Last", n ? vals[n-1] : null], ["Mean", mean], ["Std dev", sd], ["Min", mn], ["Max", mx], ["Points", n]]
+  $("#jstats").innerHTML = [["Last", n ? vals[n-1] : null], ["Mean", mean], ["Std dev", sd], ["Min", mn], ["Max", mx], ["Points", n]]
     .map(([k,v]) => `<div class="stat"><span class="mut">${k}</span><b class="mono" style="font-size:16px">${k === "Points" ? v : fmt(v)}</b></div>`).join("");
-  $("#lfoot").textContent = j ? `${j.resource} · ${j.query} every ${j.interval_s} s${j.running ? "" : " · stopped"}` : "Pick a job";
+  plot(c, pts, isTime);
+}
+function plot(c, pts, isTime) {
   const dpr = window.devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight;
   c.width = W * dpr; c.height = H * dpr;
   const g = c.getContext("2d"); g.scale(dpr, dpr); g.clearRect(0, 0, W, H);
   const cs = getComputedStyle(document.documentElement), line = cs.getPropertyValue("--line"), sub = cs.getPropertyValue("--mut"), acc = cs.getPropertyValue("--acc");
   g.font = "11px system-ui"; g.fillStyle = sub; g.strokeStyle = line; g.lineWidth = 1;
-  if (n < 1) { g.fillText("No data in this time window", 10, 20); return; }
-  const L = 74, R = 10, T = 8, B = 22;
-  const t1 = Math.max(LWIN ? now : pts[n-1][0], pts[0][0] + 1), t0 = Math.min(LWIN ? Math.max(from, pts[0][0]) : pts[0][0], t1 - 1);
-  let lo = mn, hi = mx; if (hi - lo < Math.abs(hi) * 1e-9 + 1e-15) { lo -= Math.abs(lo) * 1e-6 + 1e-9; hi += Math.abs(hi) * 1e-6 + 1e-9; }
+  const n = pts.length;
+  if (!n) { g.fillText("No data to show", 10, 20); return; }
+  const L = 74, R = 12, T = 8, B = 22;
+  let x0 = Infinity, x1 = -Infinity, lo = Infinity, hi = -Infinity;
+  for (const [x, y] of pts) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < lo) lo = y; if (y > hi) hi = y; }
+  if (x1 - x0 <= 0) { x0 -= 1; x1 += 1; }
+  if (hi - lo < Math.abs(hi) * 1e-9 + 1e-15) { lo -= Math.abs(lo) * 1e-6 + 1e-9; hi += Math.abs(hi) * 1e-6 + 1e-9; }
   const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
-  const X = t => L + (t - t0) / (t1 - t0) * (W - L - R), Y = v => T + (hi - v) / (hi - lo) * (H - T - B);
+  const X = x => L + (x - x0) / (x1 - x0) * (W - L - R), Y = v => T + (hi - v) / (hi - lo) * (H - T - B);
   g.textAlign = "right";
-  for (let k = 0; k <= 4; k++) { const v = lo + (hi - lo) * k / 4, y = Y(v); g.beginPath(); g.moveTo(L, y + .5); g.lineTo(W - R, y + .5); g.stroke(); g.fillText(fmt(v), L - 6, y + 4); }
+  const tick = v => { const d = Math.max(0, Math.min(9, 1 - Math.floor(Math.log10((hi - lo) / 4))));
+    const a = Math.abs(v); return a !== 0 && (a < 1e-4 || a >= 1e7) ? v.toExponential(3) : v.toFixed(d); };
+  for (let k = 0; k <= 4; k++) { const v = lo + (hi - lo) * k / 4, y = Y(v); g.beginPath(); g.moveTo(L, y + .5); g.lineTo(W - R, y + .5); g.stroke(); g.fillText(tick(v), L - 6, y + 4); }
   g.textAlign = "center";
-  for (let k = 0; k <= 4; k++) { const t = t0 + (t1 - t0) * k / 4; g.fillText(new Date(t*1000).toLocaleTimeString([], {hour12:false, hour:"2-digit", minute:"2-digit", second: (t1-t0) < 1200 ? "2-digit" : undefined}), Math.min(Math.max(X(t), L + 20), W - 30), H - 6); }
+  const span = x1 - x0;
+  for (let k = 0; k <= 4; k++) { const x = x0 + span * k / 4;
+    const lab = isTime ? (span > 172800 ? new Date(x*1000).toLocaleDateString([], {month:"short", day:"numeric"}) + " " : "") + new Date(x*1000).toLocaleTimeString([], {hour12:false, hour:"2-digit", minute:"2-digit", second: span < 1200 ? "2-digit" : undefined}) : fmt(x);
+    g.fillText(lab, Math.min(Math.max(X(x), L + 24), W - 34), H - 6); }
   g.strokeStyle = acc; g.lineWidth = 1.5; g.beginPath();
   const step = Math.max(1, Math.floor(n / (W * 2)));
-  for (let k = 0; k < n; k += step) { const x = X(pts[k][0]), y = Y(pts[k][1]); k ? g.lineTo(x, y) : g.moveTo(x, y); }
+  // a gap much longer than the usual spacing (job stopped, gateway restarted) breaks the line
+  const dxs = []; for (let k = 1; k < n; k += Math.max(1, Math.floor(n / 500))) dxs.push(pts[k][0] - pts[k-1][0]);
+  dxs.sort((a, b) => a - b); const gap = dxs.length ? Math.max(dxs[Math.floor(dxs.length / 2)] * 5, 1e-12) : Infinity;
+  for (let k = 0; k < n; k += step) { const x = X(pts[k][0]), y = Y(pts[k][1]);
+    k && pts[k][0] - pts[k - step][0] < gap * step ? g.lineTo(x, y) : g.moveTo(x, y); }
   g.stroke();
   if (n < 200) { g.fillStyle = acc; for (const p of pts) { g.beginPath(); g.arc(X(p[0]), Y(p[1]), 2, 0, 7); g.fill(); } }
 }
-window.addEventListener("resize", () => CUR === "logger" && drawChart());
+function fmt(v) { if (v == null || !isFinite(v)) return "–"; const a = Math.abs(v);
+  return a !== 0 && (a < 1e-3 || a >= 1e6) ? v.toExponential(4) : (+v.toPrecision(7)).toString(); }
+window.addEventListener("resize", () => CUR === "jobs" && drawRun());
+
+/* scripts */
+async function renderScripts() {
+  try { const d = await api("/api/scripts"); SCRIPTS = d.scripts; } catch (e) {}
+  $("#jpage").innerHTML = `<div class="card tw"><div class="bar" style="justify-content:space-between;margin-bottom:6px"><h2 style="margin:0">Scripts</h2><button onclick="editScript()">New script</button></div>
+    <table><thead><tr><th>Name</th><th>Kind</th><th>Size</th><th>Changed</th><th></th></tr></thead><tbody>${SCRIPTS.map(s => `<tr><td class="mono">${esc(s.name)}</td><td>${s.builtin ? "built in" : "yours"}</td><td>${kb(s.bytes)}</td><td class="mut">${ago(s.mtime)}</td>
+      <td><div class="bar" style="gap:4px;justify-content:flex-end"><button class="sm" onclick="editScript('${esc(s.ref)}')">${s.builtin ? "View" : "Edit"}</button>${s.builtin ? `<button class="sm" onclick="editScript('${esc(s.ref)}', true)">Copy</button>` : `<button class="sm danger" onclick="delScript('${esc(s.ref)}')">Delete</button>`}</div></td></tr>`).join("")}</tbody></table>
+    <div class="mut" style="margin-top:8px">A script is a pymeasure Procedure (its parameters become the job's form, its results go into data.csv) or a plain Python script using the <span class="mono">gwjob</span> helpers. Instruments are reached through this gateway: <span class="mono">gwjob.resource("k2000")</span> gives <span class="mono">TCPIP::127.0.0.1::k2000::INSTR</span>. Scripts run as the gateway's user with full access to this Pi, so only people with the password can add them.</div></div>
+    <div class="card hide" id="sedit" style="margin-top:12px"></div>`;
+}
+const NEW_SCRIPT = `"""What this script measures."""
+import time
+
+import gwjob
+from pymeasure.experiment import FloatParameter, Parameter, Procedure
+
+
+class MyMeasurement(Procedure):
+    """One line about the measurement."""
+
+    instrument = Parameter("Instrument", default="k2000")
+    interval = FloatParameter("Interval", units="s", default=1, minimum=0.1)
+
+    DATA_COLUMNS = ["Time", "Reading"]
+
+    def startup(self):
+        import pyvisa
+        self.dev = pyvisa.ResourceManager().open_resource(gwjob.resource(self.instrument))
+
+    def execute(self):
+        while not self.should_stop():
+            reading = float(self.dev.query(":FETCH?"))
+            self.emit("results", {"Time": time.time(), "Reading": reading})
+            if gwjob.sleep(self.interval):
+                break
+
+    def shutdown(self):
+        if hasattr(self, "dev"):
+            self.dev.close()
+`;
+async function editScript(ref, copy) {
+  const el = $("#sedit");
+  let src = NEW_SCRIPT, name = "my_measurement.py", ro = false;
+  if (ref) {
+    try { src = (await api(`/api/scripts/${ref}`)).source; } catch (e) { toast(e.message, true); return; }
+    name = ref.split("/")[1]; ro = ref.startsWith("builtin/") && !copy;
+    if (copy) name = name.replace(/\.py$/, "_copy.py");
+  }
+  el.classList.remove("hide");
+  el.innerHTML = `<h2>${ro ? "Built-in script" : ref && !copy ? "Edit script" : "New script"}</h2>
+    <label class="f" style="max-width:320px">File name<input id="s-name" class="mono" value="${esc(name)}"${ro || (ref && !copy) ? " disabled" : ""}></label>
+    <textarea id="s-src" class="mono" spellcheck="false" style="width:100%;min-height:420px;margin-top:8px;tab-size:4"${ro ? " readonly" : ""}>${esc(src)}</textarea>
+    <div class="bar" style="margin-top:8px">${ro ? "" : `<button class="pri" onclick="saveScript()">Save</button>`}<button onclick="$('#sedit').classList.add('hide')">Close</button></div>`;
+  $("#s-src").addEventListener("keydown", e => { if (e.key === "Tab") { e.preventDefault(); const t = e.target, s = t.selectionStart; t.setRangeText("    ", s, t.selectionEnd, "end"); } });
+  el.scrollIntoView({behavior:"smooth", block:"nearest"});
+}
+async function saveScript() {
+  const name = $("#s-name").value.trim();
+  const r = await act(() => api("/api/scripts/save", {name, source:$("#s-src").value}), "Saved");
+  if (r) { delete SCRIPT_DESC[r.ref]; await renderScripts(); }
+}
+async function delScript(ref) {
+  if (!confirm(`Delete ${ref.split("/")[1]}?`)) return;
+  if (await act(() => api("/api/scripts/delete", {ref}), "Deleted")) renderScripts();
+}
 
 /* ---------------- traffic ---------------- */
 let TROWS = [], TSEQ = 0, TPAUSE = false;
@@ -409,7 +663,7 @@ PAGES_RENDER.settings = {
   async render() {
     let cfg, ports = []; try { cfg = await api("/api/config"); ports = (await api("/api/ports")).ports; } catch (e) { $("#page").innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
     const A = S.auth, dis = canEdit() ? "" : "disabled";
-    const authCard = !A.has_password ? `<div class="card"><h2>Set a password</h2><div class="sub" style="margin-bottom:8px">Anyone on the network can view this page. Changing anything, including the console and logger, needs this password.</div>
+    const authCard = !A.has_password ? `<div class="card"><h2>Set a password</h2><div class="sub" style="margin-bottom:8px">Anyone on the network can view this page. Changing anything, including the console, jobs and scripts, needs this password.</div>
         <div class="bar"><input type="password" id="pw1" placeholder="new password" autocomplete="new-password"><input type="password" id="pw2" placeholder="repeat" autocomplete="new-password"><button class="pri" onclick="setPw()">Set password</button></div><div id="pwmsg"></div></div>`
       : !A.logged_in ? `<div class="card"><h2>Log in</h2><div class="bar"><input type="password" id="pw" placeholder="password" autocomplete="current-password" onkeydown="if(event.key==='Enter')login()"><button class="pri" onclick="login()">Log in</button></div></div>`
       : `<div class="card"><h2>Logged in</h2><div class="bar"><button onclick="logout()">Log out</button><input type="password" id="pw1" placeholder="new password" autocomplete="new-password"><input type="password" id="pw2" placeholder="repeat" autocomplete="new-password"><button onclick="setPw(true)">Change password</button></div></div>`;
@@ -436,7 +690,7 @@ PAGES_RENDER.settings = {
       <div class="card" style="margin-top:12px"><h2>Serial ports</h2><div class="tw"><table><thead><tr><th>Port</th><th>Device</th><th>Used by</th></tr></thead><tbody>
       ${ports.map(p => `<tr><td class="mono" style="word-break:break-all">${esc(p.path)}</td><td class="mono">${esc(p.dev)}</td><td>${esc(p.used_by) || '<span class="mut">free</span>'}</td></tr>`).join("") || '<tr><td colspan="3" class="mut">No USB serial ports</td></tr>'}</tbody></table></div>
       <div class="mut" style="margin-top:6px">Use the by-id name for RS-232 instruments: it follows the cable to any USB socket. Ports used by RS-232 instruments are never probed for AR488 adapters.</div></div>
-      <div class="card" style="margin-top:12px"><h2>Backup</h2><div class="sub" style="margin-bottom:8px">Aliases, instrument notes, settings changed here and logger jobs. The password isn't included.</div>
+      <div class="card" style="margin-top:12px"><h2>Backup</h2><div class="sub" style="margin-bottom:8px">Aliases, instrument notes, settings changed here and job definitions (not their results or scripts). The password isn't included.</div>
       <div class="bar"><a class="btn" style="text-decoration:none" href="/api/export">Download settings</a><label class="btn">Restore from file<input type="file" accept=".json" class="hide" onchange="importCfg(this)" ${dis}></label></div>
       <div class="mut" style="margin-top:8px">Base config: <span class="mono">${esc(cfg.config_file)}</span> · changes made here: <span class="mono">${esc(cfg.state_file)}</span></div></div>`;
   }
@@ -522,7 +776,7 @@ async function adapter(bus, action) {
 async function importCfg(inp) {
   const f = inp.files[0]; if (!f) return;
   let d; try { d = JSON.parse(await f.text()); } catch (e) { toast("Not a JSON file", true); return; }
-  if (!confirm("Replace aliases, notes, changed settings and logger jobs with the file's?")) return;
+  if (!confirm("Replace aliases, notes, changed settings and jobs with the file's? Imported jobs start out stopped.")) return;
   const r = await act(() => api("/api/import", d)); if (r) r.notes.forEach(x => toast(x));
 }
 
@@ -575,7 +829,7 @@ setInterval(async () => {
   if (document.hidden) return;
   await refresh();
   if (CUR === "traffic") PAGES_RENDER.traffic.live();
-  if (CUR === "logger") PAGES_RENDER.logger.live();
+  if (CUR === "jobs") PAGES_RENDER.jobs.live();
 }, 1500);
 refresh().then(route);
 </script>

@@ -17,13 +17,16 @@ TCPIP::<pi-ip>::k2000::INSTR         # any instrument by an alias set on the web
 | file | what |
 |---|---|
 | `ar488_vxi11.py` | the gateway (AR488 serial driver + VXI-11 device handlers) |
-| `webui.py`, `web/index.html` | web interface on port 8080 (monitoring, settings, console, logger) |
+| `webui.py`, `web/index.html` | web interface on port 8080 (monitoring, settings, console, jobs) |
+| `jobs.py`, `jobrunner.py`, `gwjob.py` | jobs: scheduling and runs (in the gateway), the runner for scripts (own process, jobs virtualenv), helpers for scripts |
+| `scripts/` | built-in job scripts: DMM logger and simulated data (pymeasure procedures), multi-instrument logger (plain script) |
 | `vxi11_server/` | vendored [python-vxi11-server](https://github.com/coburnw/python-vxi11-server) @52ecfba, patched (see below) |
 | `ar488-vxi11.toml` | config → `/etc/ar488-vxi11.toml` (buses and per-bus options) |
 | `ar488-vxi11.service` | systemd unit (runs as user `ar488gw`, group `dialout`) |
 | `install.sh` | installs to `/opt/ar488-vxi11`, enables rpcbind + the service |
 | `test_client.py` | PyVISA client for testing / scanning a bus over the network |
 | `tests/hw_tests.py` | tests against the bench instruments (parallel use, FIFO, locks, binary, speed) |
+| `tests/jobs_selftest.py` | jobs and their web API without hardware: runs, resume after restart, schedules, retries |
 | `docs/firmware.md` | AR488 firmware: the patches, build, flash, restore, adapter details |
 
 ## Install / update
@@ -34,6 +37,10 @@ journalctl -u ar488-vxi11 -f
 ```
 
 `install.sh` won't overwrite an existing `/etc/ar488-vxi11.toml`. Edit that file to change settings.
+It also sets up `/opt/ar488-vxi11/venv` with pymeasure (from the
+[pignoniG/pymeasure](https://github.com/pignoniG/pymeasure) fork, branch `gpibpi`, which has the
+drivers for these instruments) and pyvisa-py, for script jobs. `SKIP_VENV=1 ./install.sh` leaves
+that virtualenv alone; `PYMEASURE=<pip requirement>` installs pymeasure from somewhere else.
 
 ## Adapters and instruments
 
@@ -80,7 +87,7 @@ present:
 ## RS-232 instruments
 
 Instruments on USB-to-RS-232 cables work like GPIB instruments: same VXI-11
-resource style, FIFO queue, locks, console, logger, trace and aliases. Add them
+resource style, FIFO queue, locks, console, jobs, trace and aliases. Add them
 in `/etc/ar488-vxi11.toml` as `[[serial]]` (see the comments there) or on the
 web page (Settings → Add an RS-232 instrument). There, *Find settings* tries
 `*IDN?` at the common speeds and line ends.
@@ -121,7 +128,7 @@ a LAN without internet, and it also works on a phone.
 | Dashboard | one card per bus (adapter, port, firmware, speed, instruments with activity, queue, locks), clients, Pi health, recent events |
 | Instruments | every instrument seen on a bus or used, with identity, notes and **aliases**. *Scan buses* finds them (`++fndl`). *Identify* sends `*IDN?` or `ID?` (only on request, because older HP instruments don't understand `*IDN?`). *Connect* shows the VISA string and a PyVISA example. |
 | Console | send commands and queries by hand, plus serial poll, device clear, trigger and local. It uses the same queue and locks as every client. Escapes `\n \r \t \xHH`; ↑ recalls history. |
-| Logger | jobs that send a query at a fixed interval (optional setup command once at start), log the first number of each reply, and chart it with last, mean, std dev, min and max. CSV download. Jobs run in the gateway, so no PC needs to stay connected, and they survive restarts. |
+| Jobs | measurements the gateway runs by itself: query loggers, scripts and pymeasure procedures, started by hand or on a schedule, continued after a reboot. Every run's results: chart (any column against any other), last, mean, std dev, min and max, downloads, output log. The *Scripts* tab lists the built-in scripts and holds your own. See [Jobs](#jobs). |
 | Traffic | live trace of every operation on every instrument: client, data (first 160 bytes), duration, errors. Kept in memory, last 2000. |
 | Clients | connected VXI-11 clients, their instruments and locks. *Disconnect* frees a lock held by a crashed program. |
 | Settings | password; FIFO hold time and log level; per bus: pinned port, serial speed, no-EOI addresses and timeout, IFC on open; adapter actions (reopen, pulse IFC, store bus name in the adapter's EEPROM); RS-232 instruments: add, edit, delete, *Find settings*; list of USB serial ports and what uses them; settings backup and restore |
@@ -132,13 +139,14 @@ programs can open `TCPIP::gpibpi::k2000::INSTR`. The alias keeps working if the
 instrument moves to another bus or address; just update it on the page.
 
 **Access:** viewing is open to the LAN. Anything that changes something
-(settings, console, logger, adapter actions, disconnecting clients) needs the
+(settings, console, jobs and scripts, adapter actions, disconnecting clients) needs the
 password. You set it on the Settings page on the first visit; until then
 nothing can be changed. Sessions last 12 hours.
 
-**Storage:** settings changed on the page, aliases, notes, logger jobs and the
-password hash are kept in `/var/lib/ar488-vxi11/state.json` (owner-only), and
-logger data in `/var/lib/ar488-vxi11/logs/<job>.csv`. They take precedence over
+**Storage:** settings changed on the page, aliases, notes, job definitions and the
+password hash are kept in `/var/lib/ar488-vxi11/state.json` (owner-only); job
+runs in `/var/lib/ar488-vxi11/jobs/<job>/<run>/` and your scripts in
+`/var/lib/ar488-vxi11/scripts/`. They take precedence over
 `/etc/ar488-vxi11.toml`, which stays the base config; *Use config file values*
 removes a change. Port and speed changes need a *Reopen*. Everything else
 applies at once. To disable the page or move it, see `[web]` in the toml. To
@@ -147,6 +155,101 @@ reset a forgotten password, stop the service and delete `web.pw` from
 
 **Logging the Keithley 2000:** use `:FETCH?`, not `READ?`. See the instruments
 table below.
+
+## Jobs
+
+A job is a measurement the gateway runs on its own, so no PC has to stay on.
+
+* **Query logger:** sends a query at a fixed interval (and a setup command at
+  each start), records the first number of every reply and the full reply.
+  Runs inside the gateway; needs nothing else.
+* **Script:** a pymeasure `Procedure` or a plain Python script from the
+  *Scripts* tab, run by `jobrunner.py` in its own process with the jobs
+  virtualenv's python. It reaches the instruments through the gateway over
+  VXI-11 on 127.0.0.1, so it waits its turn in the same FIFO queue and honours
+  the same locks as every other client, and the Traffic and Clients pages show
+  it as `job: <name>`.
+
+**Schedule.** Start by hand or at a time; optionally repeat every N
+minutes/hours/days; stop each run when the script ends or after a time limit;
+stop for good at a time.
+
+**Reboots and errors.** A job that was running when the gateway stopped
+(reboot, power cut, `systemctl restart`) **continues the same run** when the
+gateway is back: a logger or procedure appends to the same `data.csv`, and the
+run records when it was resumed. It can also be set to start a new run or to
+stay stopped. A script that fails is restarted after a delay (default 30 s, up
+to 10 times in a row; the count resets after 10 minutes of running) and its run
+continues; after that the run is marked failed with the error.
+
+**Results.** Each start makes a run folder
+`/var/lib/ar488-vxi11/jobs/<job>/<YYYYmmdd-HHMMSS>/`:
+
+| file | what |
+|---|---|
+| `data.csv` | the results. A pymeasure procedure writes pymeasure's format (parameters in a `#` header), so `pymeasure.experiment.Results.load()` reads it back. |
+| `output.log` | everything the script printed or logged, with resumes and errors |
+| `run.json` | start, end, status (running, finished, stopped, failed), reason, resumes, retries, the job settings used |
+| `progress.json` | progress and status message, if the script reports them |
+| anything else | files the script writes in its working directory (the run folder) |
+
+The Jobs page charts any column against any other, and has download links for
+every file of the run. The same data is in the API (open to the LAN like the
+rest of the page):
+
+```
+GET /api/jobs                                   jobs and their state
+GET /api/jobs/<job>/runs                        runs of a job
+GET /api/jobs/<job>/runs/<run>/data?offset=N    data.csv as numbers, from byte N (0: header and last rows)
+GET /api/jobs/<job>/runs/<run>/file/data.csv    any file of the run
+```
+
+**Writing a script.** A pymeasure procedure is the most convenient: its
+parameters become the job's form, and `emit("results", {...})` rows go into
+`data.csv`. `should_stop()` turns true on Stop, at the scheduled end, and
+when the gateway stops; return promptly then. `gwjob.resource("k2000")` gives
+the VISA string of an instrument on this gateway
+(`TCPIP::127.0.0.1::k2000::INSTR`); pymeasure drivers take it directly.
+
+```python
+import gwjob
+from pymeasure.experiment import FloatParameter, Parameter, Procedure
+from pymeasure.instruments.hp import HP3456A
+
+
+class Drift(Procedure):
+    """HP 3456A DC volts every minute."""
+
+    meter = Parameter("Instrument", default="hp3456")
+    interval = FloatParameter("Interval", units="s", default=60)
+
+    DATA_COLUMNS = ["Time", "Voltage (V)"]
+
+    def startup(self):
+        self.dmm = HP3456A(gwjob.resource(self.meter))
+        self.dmm.reset()
+        self.dmm.function_ = "DCV"
+        self.dmm.trigger_mode = "hold"
+
+    def execute(self):
+        import time
+        while not self.should_stop():
+            self.emit("results", {"Time": time.time(), "Voltage (V)": self.dmm.reading})
+            if gwjob.sleep(self.interval):      # wakes up early on stop
+                break
+```
+
+A plain script runs top to bottom with `gwjob.params` (defaults from a
+module-level `PARAMETERS = {...}`), `gwjob.record(**values)` to append a row
+to `data.csv`, `gwjob.should_stop()`, `gwjob.sleep()`, `gwjob.progress()` and
+`gwjob.resumed` (true when continuing after a reboot or an error). See
+`scripts/multi_logger.py`.
+
+Scripts run as the gateway's user (`ar488gw`) with access to the Pi's network
+and the state folder, which is why adding or editing them needs the password.
+
+`tests/jobs_selftest.py` tests all of this without hardware: it runs the web
+API and the job manager on a scratch folder and port 8091.
 
 ## Gateway queries (`inst0`)
 

@@ -720,6 +720,7 @@ ADAPTERS = {}       # "gpib0" -> AR488Adapter
 NAME_RE = re.compile(r"^\s*(gpib\d+)\s*,\s*(\d+)\s*(?:,\s*\d+\s*)?$", re.I)
 ALIASES = {}        # alias (lower case) -> "gpibN,addr"; managed by the web UI
 STARTED_AT = time.time()
+LOCAL_NAMER = None  # port -> label for connections from 127.0.0.1 (set by jobs: "job: name")
 
 
 # ---- monitoring: per-instrument statistics, traffic trace, recent log -------
@@ -889,6 +890,10 @@ class GpibDevice(Vxi11.InstrumentDevice):
         if label:
             return label
         addr = getattr(self, "client_address", None)
+        if addr and addr[0].startswith("127.") and LOCAL_NAMER and label is None:
+            # a job on this Pi: name it after the job (looked up once per link)
+            self.client_label = LOCAL_NAMER(addr[1]) or ""
+            return self.client_label or addr[0]
         return addr[0] if addr else "?"
 
     def _note(self, op, t0, sent=b"", got=b"", r=None):
@@ -1222,11 +1227,11 @@ def add_serial(cfg):
     return s
 
 
-def load_web_section(path):
-    """The [web] table of the config file (port, bind, enabled, state_dir)."""
+def load_web_section(path, table="web"):
+    """A table of the config file: [web] (port, bind, enabled, state_dir) or [jobs] (python)."""
     try:
         with open(path, "rb") as f:
-            return tomllib.load(f).get("web", {})
+            return tomllib.load(f).get(table, {})
     except (OSError, tomllib.TOMLDecodeError):
         return {}
 
@@ -1293,6 +1298,15 @@ def main():
     log.info("VXI-11 gateway up: %s", ", ".join(
         [f"{n} -> {a.current_port or 'NOT FOUND'}" for n, a in sorted(ADAPTERS.items())] +
         [f"{n} -> {s.current_port or 'NOT OPEN'} (RS-232 {s.settings_text})" for n, s in sorted(SERIALS.items())]))
+    webui.bind_gateway(sys.modules[__name__], state, args.config)
+    try:
+        import jobs
+        jobs.start(webui, state, load_web_section(args.config, "jobs"))
+        global LOCAL_NAMER
+        LOCAL_NAMER = jobs.label_for_port
+    except Exception:
+        jobs = None
+        log.exception("jobs failed to start (VXI-11 keeps running)")
     if web_cfg.get("enabled", True):
         try:
             webui.start(sys.modules[__name__], state, args.config, server_cfg,
@@ -1304,6 +1318,8 @@ def main():
     signal.signal(signal.SIGTERM, lambda *a: stop.set())
     signal.signal(signal.SIGINT, lambda *a: stop.set())
     stop.wait()
+    if jobs:
+        jobs.shutdown()             # they stay active and resume at the next start
     try:
         server.close()
     except OSError as e:

@@ -4,14 +4,12 @@ Runs inside the gateway process (so it sees live queues, locks and clients) on a
 plain http.server; the page is web/index.html, everything else is a JSON API.
 
 Reading is open to the LAN; anything that changes state (settings, console,
-logger, adapter actions) needs the password set on the Settings page.
+jobs, adapter actions) needs the password set on the Settings page.
 Changes made here are stored in <state_dir>/state.json on top of the .toml file.
 """
 import collections
-import csv
 import hashlib
 import hmac
-import io
 import json
 import logging
 import os
@@ -25,6 +23,8 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
+import jobs
+
 log = logging.getLogger("webui")
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
@@ -32,8 +32,6 @@ SESSION_S = 12 * 3600
 PBKDF2_ITER = 120_000
 MAX_BODY = 1 << 20
 ALIAS_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
-LOGGER_POINTS = 5000            # points kept in memory per logger job (the CSV has all)
-FLOAT_RE = re.compile(rb"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
 
 GW = None                       # the gateway module (ar488_vxi11 running as __main__)
 STATE = None
@@ -47,7 +45,7 @@ LABELS = {}                     # negative link id -> label (console, logger job
 
 # ---- persistent state --------------------------------------------------------
 class State:
-    """JSON file with aliases, instrument notes, setting overrides, logger jobs and
+    """JSON file with aliases, instrument notes, setting overrides, jobs and
     the web password hash."""
 
     def __init__(self, state_dir=None):
@@ -80,7 +78,7 @@ class State:
         except (OSError, ValueError) as e:
             log.error("can't read %s (%s), starting with empty web state", self.path, e)
         for k, v in (("aliases", {}), ("instruments", {}), ("overrides", {}),
-                     ("logger", []), ("web", {}), ("serial", {})):
+                     ("logger", []), ("jobs", []), ("web", {}), ("serial", {})):
             self.data.setdefault(k, v)
 
     def save(self):
@@ -232,7 +230,7 @@ class Health(threading.Thread):
 HEALTH = Health()
 
 
-# ---- talking to instruments from the web (console, identify, logger) ----------
+# ---- talking to instruments from the web (console, identify, logger jobs) -----
 def registry():
     return GW.IS.Vxi11Server._device_registry
 
@@ -307,121 +305,6 @@ def console_device(resource):
         if key not in CONSOLE:
             CONSOLE[key] = make_device(key, "web console")[1]
         return CONSOLE[key]
-
-
-# ---- logger ------------------------------------------------------------------
-class LoggerJob(threading.Thread):
-    def __init__(self, cfg):
-        super().__init__(daemon=True, name=f"logger-{cfg['id']}")
-        self.cfg = cfg
-        self.stop_ev = threading.Event()
-        self.points = collections.deque(maxlen=LOGGER_POINTS)   # (t, value or None, reply)
-        self.count = 0
-        self.errors = 0
-        self.last_error = ""
-        self.last_reply = ""
-        self.started = None
-        self.csv_path = os.path.join(STATE.dir, "logs", f"{cfg['id']}.csv")
-        self._load_tail()
-
-    def _load_tail(self):
-        try:
-            with open(self.csv_path, newline="") as f:
-                rows = list(csv.reader(f))[1:]
-            for r in rows[-LOGGER_POINTS:]:
-                try:
-                    v = float(r[2]) if r[2] != "" else None
-                    self.points.append((float(r[1]), v, r[3] if len(r) > 3 else ""))
-                except (ValueError, IndexError):
-                    pass
-        except OSError:
-            pass
-
-    def run(self):
-        c = self.cfg
-        self.started = time.time()
-        os.makedirs(os.path.dirname(self.csv_path), exist_ok=True)
-        try:
-            key, dev = make_device(c["resource"], f"logger: {c['name']}")
-        except KeyError:
-            self.last_error = f"unknown instrument {c['resource']}"
-            return
-        tmo = int(float(c.get("timeout_s", 5)) * 1000)
-        if c.get("setup"):
-            try:
-                dev_io(dev, "write", unescape(c["setup"]), tmo)
-            except IOError_ as e:
-                self.errors += 1
-                self.last_error = f"{time.strftime('%H:%M:%S')} setup: {e}"
-        interval = max(0.2, float(c.get("interval_s", 1)))
-        nxt = time.monotonic()
-        while not self.stop_ev.is_set():
-            t = time.time()
-            try:
-                reply, _ = dev_io(dev, "query", unescape(c["query"]), tmo)
-                m = FLOAT_RE.search(reply or b"")
-                v = float(m.group(0)) if m else None
-                txt = (reply or b"").decode("latin-1").strip()
-            except IOError_ as e:
-                v, txt = None, ""
-                self.errors += 1
-                self.last_error = f"{time.strftime('%H:%M:%S')} {e}"
-            self.points.append((t, v, txt))
-            self.count += 1
-            self.last_reply = txt[:80]
-            self._append(t, v, txt)
-            nxt += interval
-            delay = nxt - time.monotonic()
-            if delay < 0:                       # fell behind (slow instrument): don't burst
-                nxt = time.monotonic()
-                delay = 0
-            self.stop_ev.wait(delay)
-        dev.device_close()
-
-    def _append(self, t, v, txt):
-        new = not os.path.exists(self.csv_path)
-        try:
-            with open(self.csv_path, "a", newline="") as f:
-                w = csv.writer(f)
-                if new:
-                    w.writerow(["time", "unix", "value", "reply"])
-                w.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)) + f".{int(t % 1 * 1000):03d}",
-                            f"{t:.3f}", "" if v is None else repr(v), txt[:200]])
-        except OSError as e:
-            self.last_error = f"CSV: {e}"
-
-    def info(self):
-        return {**self.cfg, "running": self.is_alive(), "count": self.count, "errors": self.errors,
-                "last_error": self.last_error, "last_reply": self.last_reply,
-                "started": self.started,
-                "csv_bytes": os.path.getsize(self.csv_path) if os.path.exists(self.csv_path) else 0}
-
-
-JOBS = {}                       # id -> LoggerJob (running or last run)
-JOBS_LOCK = threading.Lock()
-
-
-def job_cfgs():
-    return {j["id"]: j for j in STATE.data["logger"]}
-
-
-def start_job(jid):
-    with JOBS_LOCK:
-        old = JOBS.get(jid)
-        if old and old.is_alive():
-            return
-        cfg = job_cfgs()[jid]
-        j = LoggerJob(cfg)
-        JOBS[jid] = j
-        j.start()
-
-
-def stop_job(jid):
-    with JOBS_LOCK:
-        j = JOBS.get(jid)
-    if j:
-        j.stop_ev.set()
-        j.join(timeout=15)
 
 
 def unescape(s):
@@ -558,16 +441,20 @@ def clients():
         for lid, dev in list(c.links.items()):
             links.append({"link": lid, "device": dev.device_name,
                           "locked": getattr(dev.lock, "lock_id", 0) == lid})
-        out.append({"id": c.conn_id, "ip": c.client_address[0], "port": c.client_address[1],
+        ip = c.client_address[0]
+        if ip.startswith("127.") and not hasattr(c, "gw_label"):
+            c.gw_label = jobs.label_for_port(c.client_address[1])
+        out.append({"id": c.conn_id, "ip": getattr(c, "gw_label", None) or ip, "port": c.client_address[1],
                     "connected_at": c.connected_at, "last_activity": c.last_activity,
                     "calls": c.calls, "links": links, "internal": False})
-    with JOBS_LOCK:
-        for j in JOBS.values():
-            if j.is_alive():
-                out.append({"id": None, "ip": f"logger: {j.cfg['name']}", "port": None,
-                            "connected_at": j.started, "last_activity": j.points[-1][0] if j.points else j.started,
-                            "calls": j.count, "links": [{"link": None, "device": j.cfg["resource"], "locked": False}],
-                            "internal": True})
+    with jobs.LOCK:
+        live = [(jobs.cfg_of(jid), rt.runner) for jid, rt in jobs.RT.items()
+                if isinstance(rt.runner, jobs.LoggerRunner) and rt.runner.alive()]
+    for c, r in live:
+        out.append({"id": None, "ip": f"job: {c['name']}", "port": None,
+                    "connected_at": r.started_at, "last_activity": r.last_at or r.started_at,
+                    "calls": r.count, "links": [{"link": None, "device": c["resource"], "locked": False}],
+                    "internal": True})
     return out
 
 
@@ -885,14 +772,17 @@ def import_state(d):
                 if not isinstance(d[k], dict):
                     raise ValueError(f"{k} must be an object")
                 STATE.data[k] = d[k]
-        if "logger" in d:
-            if not isinstance(d["logger"], list):
-                raise ValueError("logger must be a list")
-            STATE.data["logger"] = d["logger"]
+        if "logger" in d and isinstance(d["logger"], list):
+            STATE.data["logger"] = d["logger"]      # an old backup: becomes jobs at the next start
+        if "jobs" in d:
+            if not isinstance(d["jobs"], list):
+                raise ValueError("jobs must be a list")
+            STATE.data["jobs"] = [{**j, "active": False, "run": None, "next_start": None}
+                                  for j in d["jobs"] if isinstance(j, dict) and "id" in j]
         STATE.save()
     GW.ALIASES.clear()
     GW.ALIASES.update(STATE.aliases())
-    return ["Imported. Restart the gateway to apply bus settings and logger jobs"]
+    return ["Imported. Restart the gateway to apply bus settings and jobs; imported jobs are stopped"]
 
 
 # ---- HTTP ----------------------------------------------------------------------
@@ -959,33 +849,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, effective_config())
             if u.path == "/api/ports":
                 return self._send(200, {"ports": list_ports()})
-            if u.path == "/api/logger":
-                with JOBS_LOCK:
-                    jobs = [JOBS[j["id"]].info() if j["id"] in JOBS else
-                            {**j, "running": False, "count": 0, "errors": 0, "last_error": "",
-                             "last_reply": "", "started": None,
-                             "csv_bytes": _csv_size(j["id"])}
-                            for j in STATE.data["logger"]]
-                return self._send(200, {"jobs": jobs})
-            m = re.fullmatch(r"/api/logger/([\w-]+)/(data|csv)", u.path)
-            if m:
-                jid, what = m.groups()
-                if what == "csv":
-                    path = os.path.join(STATE.dir, "logs", f"{jid}.csv")
-                    if not os.path.exists(path):
-                        return self._send(404, {"error": "no data yet"})
-                    with open(path, "rb") as f:
-                        data = f.read()
-                    name = re.sub(r"[^\w-]+", "_", job_cfgs().get(jid, {}).get("name", jid))
-                    return self._send(200, data, "text/csv",
-                                      {"Content-Disposition": f'attachment; filename="{name}.csv"'})
-                since = float(q.get("since", 0))
-                with JOBS_LOCK:
-                    j = JOBS.get(jid)
-                pts = [p for p in (j.points if j else []) if p[0] > since]
-                if not j:
-                    pts = _csv_points(jid, since)
-                return self._send(200, {"points": pts[-LOGGER_POINTS:]})
+            if u.path.startswith(("/api/jobs", "/api/scripts")):
+                try:
+                    return self._jobs_get(u.path, q)
+                except (KeyError, FileNotFoundError):
+                    return self._send(404, {"error": "not found"})
+                except ValueError as e:
+                    return self._send(400, {"error": str(e)})
             if u.path == "/api/export":
                 return self._send(200, json.dumps(export_state(), indent=1).encode(), "application/json",
                                   {"Content-Disposition": 'attachment; filename="ar488-vxi11-settings.json"'})
@@ -1112,124 +982,100 @@ class Handler(BaseHTTPRequestHandler):
             return {"ok": True}
         if p == "/api/import":
             return {"ok": True, "notes": import_state(body)}
-        if p == "/api/logger/save":
-            return self._logger_save(body)
-        m = re.fullmatch(r"/api/logger/([\w-]+)/(start|stop|delete|clear)", p)
-        if m:
-            jid, act = m.groups()
-            if jid not in job_cfgs():
-                raise ValueError("no such logger job")
-            if act == "start":
-                _job_enabled(jid, True)
-                start_job(jid)
-            elif act == "stop":
-                _job_enabled(jid, False)
-                stop_job(jid)
-            elif act == "clear":
-                path = os.path.join(STATE.dir, "logs", f"{jid}.csv")
-                if os.path.exists(path):
-                    os.remove(path)
-                with JOBS_LOCK:
-                    if jid in JOBS:
-                        JOBS[jid].points.clear()
-            elif act == "delete":
-                stop_job(jid)
-                with STATE.lock:
-                    STATE.data["logger"] = [j for j in STATE.data["logger"] if j["id"] != jid]
-                    STATE.save()
-                with JOBS_LOCK:
-                    JOBS.pop(jid, None)
-                path = os.path.join(STATE.dir, "logs", f"{jid}.csv")
-                if os.path.exists(path):
-                    os.remove(path)
-            return {"ok": True}
+        if p.startswith(("/api/jobs", "/api/scripts")):
+            return self._jobs_post(p, body, who)
         raise ValueError(f"unknown request {p}")
 
-    def _logger_save(self, body):
-        name = str(body.get("name", "")).strip()[:60]
-        if not name:
-            raise ValueError("Give the job a name")
-        key = registry().resolve(str(body.get("resource", "")))
-        if key == "inst0":
-            raise ValueError("pick an instrument")
-        query = str(body.get("query", "")).strip()
-        if not query:
-            raise ValueError("Enter the query to send, e.g. READ?")
-        interval = float(body.get("interval_s", 1))
-        if not 0.2 <= interval <= 86400:
-            raise ValueError("interval must be 0.2 s to 1 day")
-        timeout = float(body.get("timeout_s", 5))
-        if not 0.1 <= timeout <= 120:
-            raise ValueError("timeout must be 0.1 to 120 s")
-        jid = str(body.get("id") or "") or secrets.token_hex(4)
-        cfg = {"id": jid, "name": name, "resource": str(body["resource"]).strip(),
-               "setup": str(body.get("setup", "")), "query": query, "interval_s": interval,
-               "timeout_s": timeout, "enabled": bool(body.get("enabled", False))}
-        was_running = False
-        with JOBS_LOCK:
-            j = JOBS.get(jid)
-            was_running = bool(j and j.is_alive())
-        if was_running:
-            stop_job(jid)
-        with STATE.lock:
-            jobs = [j for j in STATE.data["logger"] if j["id"] != jid]
-            jobs.append(cfg)
-            STATE.data["logger"] = jobs
-            STATE.save()
-        with JOBS_LOCK:
-            JOBS.pop(jid, None)
-        if cfg["enabled"] or was_running:
-            _job_enabled(jid, True)
-            start_job(jid)
-        return {"ok": True, "id": jid}
+    # jobs, runs and scripts
+    RUN_RE = re.compile(r"/api/jobs/([0-9a-f]{8})/runs/([\w.-]+)(?:/(data|log|files|file)(?:/(.+))?)?")
 
+    def _jobs_get(self, path, q):
+        if path == "/api/jobs":
+            return self._send(200, jobs.status())
+        m = re.fullmatch(r"/api/jobs/([0-9a-f]{8})/runs", path)
+        if m:
+            jobs.cfg_of(m.group(1))
+            return self._send(200, {"runs": jobs.list_runs(m.group(1))})
+        m = self.RUN_RE.fullmatch(path)
+        if m:
+            jid, rid, what, name = m.groups()
+            jobs.cfg_of(jid)
+            if not os.path.isdir(jobs.run_dir(jid, rid)):
+                return self._send(404, {"error": "no such run"})
+            if what == "data":
+                return self._send(200, jobs.read_data(jid, rid, int(q.get("offset", 0)),
+                                                      max(1, min(200000, int(q.get("tail", 20000))))))
+            if what == "log":
+                return self._send(200, {"log": jobs.log_tail(jid, rid)})
+            if what == "files":
+                return self._send(200, {"files": jobs.run_files(jid, rid)})
+            if what == "file" and name:
+                fp = jobs.file_path(jid, rid, name)
+                with open(fp, "rb") as f:
+                    data = f.read()
+                job = re.sub(r"[^\w-]+", "_", jobs.cfg_of(jid)["name"])
+                fname = f"{job}_{rid}_{os.path.basename(fp)}"
+                ctype = "text/csv" if fp.endswith(".csv") else "text/plain; charset=utf-8" \
+                    if fp.endswith((".log", ".txt", ".json")) else "application/octet-stream"
+                return self._send(200, data, ctype, {"Content-Disposition": f'attachment; filename="{fname}"'})
+            return self._send(200, {**jobs.run_info(jid, rid), "files": jobs.run_files(jid, rid)})
+        if path == "/api/scripts":
+            return self._send(200, {"scripts": jobs.list_scripts(), "python": jobs.PYTHON})
+        m = re.fullmatch(r"/api/scripts/(builtin|user)/([\w.-]+\.py)(/describe)?", path)
+        if m:
+            ref = f"{m.group(1)}/{m.group(2)}"
+            if m.group(3):
+                return self._send(200, jobs.describe(ref))
+            return self._send(200, {"ref": ref, "source": jobs.read_script(ref)})
+        return self._send(404, {"error": "not found"})
 
-def _job_enabled(jid, on):
-    with STATE.lock:
-        for j in STATE.data["logger"]:
-            if j["id"] == jid:
-                j["enabled"] = on
-        STATE.save()
-
-
-def _csv_size(jid):
-    p = os.path.join(STATE.dir, "logs", f"{jid}.csv")
-    return os.path.getsize(p) if os.path.exists(p) else 0
-
-
-def _csv_points(jid, since):
-    path = os.path.join(STATE.dir, "logs", f"{jid}.csv")
-    pts = []
-    try:
-        with open(path, newline="") as f:
-            for r in list(csv.reader(f))[1:][-LOGGER_POINTS:]:
-                try:
-                    t = float(r[1])
-                    if t > since:
-                        pts.append((t, float(r[2]) if r[2] else None, r[3] if len(r) > 3 else ""))
-                except (ValueError, IndexError):
-                    pass
-    except OSError:
-        pass
-    return pts
-
+    def _jobs_post(self, p, body, who):
+        if p == "/api/jobs/save":
+            jid = jobs.save_job(body)
+            if body.get("start"):
+                jobs.activate(jid)
+            log.info("job %s saved by %s", body.get("name"), who)
+            return {"ok": True, "id": jid}
+        m = re.fullmatch(r"/api/jobs/([0-9a-f]{8})/(start|stop|delete)", p)
+        if m:
+            jid, act = m.groups()
+            name = jobs.cfg_of(jid)["name"]
+            if act == "start":
+                jobs.activate(jid)
+            elif act == "stop":
+                jobs.deactivate(jid, f"stopped from the web ({who})")
+            else:
+                jobs.delete_job(jid)
+            log.info("job %s: %s from %s", name, act, who)
+            return {"ok": True}
+        m = re.fullmatch(r"/api/jobs/([0-9a-f]{8})/runs/([\w.-]+)/delete", p)
+        if m:
+            jobs.delete_run(*m.groups())
+            return {"ok": True}
+        if p == "/api/scripts/save":
+            ref = jobs.save_script(str(body.get("name", "")).strip(), str(body.get("source", "")))
+            log.info("script %s saved by %s", ref, who)
+            return {"ok": True, "ref": ref}
+        if p == "/api/scripts/delete":
+            jobs.delete_script(str(body.get("ref", "")))
+            return {"ok": True}
+        raise ValueError(f"unknown request {p}")
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
 
-def start(gw, state, config_path, server_cfg, bind="0.0.0.0", port=8080):
+def bind_gateway(gw, state, config_path):
+    """Hook up the gateway module and state (also used by jobs without the web page)."""
     global GW, STATE, CONFIG_PATH
     GW, STATE, CONFIG_PATH = gw, state, config_path
+
+
+def start(gw, state, config_path, server_cfg, bind="0.0.0.0", port=8080):
+    bind_gateway(gw, state, config_path)
     HEALTH.start()
     srv = Server((bind, port), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True, name="web").start()
     log.info("web interface on http://%s:%d/ (settings in %s)", os.uname().nodename, port, state.dir)
-    for j in STATE.data["logger"]:
-        if j.get("enabled"):
-            try:
-                start_job(j["id"])
-            except Exception:
-                log.exception("logger job %s didn't start", j.get("name"))
     return srv

@@ -1,0 +1,241 @@
+"""Self-test of jobs and the jobs web API, without hardware or a running gateway.
+
+Starts the web server and the job manager in this process on a scratch state
+directory and port 8091 (VXI-11 isn't started, so the real gateway is not
+disturbed), then drives everything over HTTP. Script jobs need the jobs
+virtualenv (/opt/ar488-vxi11/venv, or --python).
+
+    python3 tests/jobs_selftest.py            # all phases
+    python3 tests/jobs_selftest.py --keep     # keep the scratch directory
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+PORT = 8091
+BASE = f"http://127.0.0.1:{PORT}"
+FAILS = []
+
+
+def check(cond, what):
+    print(("  ok   " if cond else "  FAIL ") + what, flush=True)
+    if not cond:
+        FAILS.append(what)
+
+
+class Client:
+    def __init__(self):
+        self.cookie = ""
+
+    def req(self, path, body=None):
+        data = None if body is None else json.dumps(body).encode()
+        r = urllib.request.Request(BASE + path, data=data, headers={
+            "Content-Type": "application/json", "Cookie": self.cookie})
+        try:
+            with urllib.request.urlopen(r, timeout=30) as resp:
+                c = resp.headers.get("Set-Cookie")
+                if c:
+                    self.cookie = c.split(";")[0]
+                raw = resp.read()
+                return json.loads(raw) if resp.headers.get("Content-Type", "").startswith("application/json") else raw
+        except urllib.error.HTTPError as e:
+            return {"_status": e.code, **json.loads(e.read() or b"{}")}
+
+
+def serve(state_dir, python):
+    """Run in a child process: web API + jobs on state_dir until killed."""
+    sys.path.insert(0, ROOT)
+    import logging
+    import types
+    logging.basicConfig(level=logging.INFO, format="    server: %(name)s: %(message)s")
+    import jobs
+    import webui
+    gw = types.SimpleNamespace(AdapterError=type("AdapterError", (Exception,), {}))
+    state = webui.State(state_dir)
+    webui.bind_gateway(gw, state, "/dev/null")
+    if not webui.has_password():
+        webui.set_password("selftest")
+    jobs.start(webui, state, {"python": python})
+    srv = webui.Server(("127.0.0.1", PORT), webui.Handler)
+    import signal
+    import threading
+
+    def stop(*a):
+        jobs.shutdown()
+        os._exit(0)
+    signal.signal(signal.SIGTERM, stop)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    signal.pause()
+
+
+def start_server(state_dir, python):
+    p = subprocess.Popen([sys.executable, __file__, "--serve", state_dir, "--python", python])
+    for _ in range(50):
+        try:
+            urllib.request.urlopen(BASE + "/api/jobs", timeout=1)
+            return p
+        except OSError:
+            time.sleep(0.2)
+    raise RuntimeError("server didn't start")
+
+
+def stop_server(p):
+    p.terminate()
+    p.wait(20)
+
+
+def wait_for(fn, timeout, step=0.5):
+    t = time.time() + timeout
+    while time.time() < t:
+        v = fn()
+        if v:
+            return v
+        time.sleep(step)
+    return fn()
+
+
+def job(c, jid):
+    return next(j for j in c.req("/api/jobs")["jobs"] if j["id"] == jid)
+
+
+def rows(c, jid, rid):
+    return c.req(f"/api/jobs/{jid}/runs/{rid}/data")["rows"]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--serve")
+    ap.add_argument("--python", default="/opt/ar488-vxi11/venv/bin/python")
+    ap.add_argument("--keep", action="store_true")
+    a = ap.parse_args()
+    if a.serve:
+        return serve(a.serve, a.python)
+
+    d = tempfile.mkdtemp(prefix="gw-jobs-")
+    print(f"state in {d}")
+    srv = start_server(d, a.python)
+    c = Client()
+    try:
+        print("auth and scripts")
+        r = c.req("/api/jobs/save", {"name": "x"})
+        check(r.get("_status") == 403, "changes need a login")
+        check(c.req("/api/login", {"password": "selftest"}).get("ok"), "login")
+        names = [s["name"] for s in c.req("/api/scripts")["scripts"]]
+        check({"dmm_logger.py", "multi_logger.py", "simulated_data.py"} <= set(names), f"built-in scripts {names}")
+        desc = c.req("/api/scripts/builtin/simulated_data.py/describe")
+        check(desc.get("kind") == "procedure" and len(desc["parameters"]) == 5, "describe a procedure")
+
+        print("run, live data, stop")
+        r = c.req("/api/jobs/save", {"name": "sim", "kind": "script", "script": "builtin/simulated_data.py",
+                                     "params": {"interval": 0.2}, "start": True})
+        jid = r["id"]
+        check(wait_for(lambda: job(c, jid)["running"], 10), "job running")
+        rid = job(c, jid)["run"]
+        check(wait_for(lambda: len(rows(c, jid, rid)) >= 5, 15), "data rows arrive")
+        cols = c.req(f"/api/jobs/{jid}/runs/{rid}/data")["columns"]
+        check(cols == ["Time", "Elapsed (s)", "Value (V)"], f"columns {cols}")
+        off = c.req(f"/api/jobs/{jid}/runs/{rid}/data")["offset"]
+        time.sleep(1)
+        more = c.req(f"/api/jobs/{jid}/runs/{rid}/data?offset={off}")["rows"]
+        check(0 < len(more) < 10, f"incremental read gives only new rows ({len(more)})")
+
+        print("gateway restart: the run continues")
+        n_before = len(rows(c, jid, rid))
+        stop_server(srv)
+        info = json.load(open(os.path.join(d, "jobs", jid, rid, "run.json")))
+        check(info["status"] == "running", "run still marked running after shutdown")
+        srv = start_server(d, a.python)
+        c.req("/api/login", {"password": "selftest"})
+        check(wait_for(lambda: job(c, jid)["running"], 10), "job resumed after restart")
+        check(job(c, jid)["run"] == rid, "same run")
+        check(wait_for(lambda: len(rows(c, jid, rid)) > n_before + 3, 15), "rows appended to the same file")
+        info = c.req(f"/api/jobs/{jid}/runs/{rid}")
+        check(len(info.get("resumes", [])) == 1, f"resume recorded: {info.get('resumes')}")
+        with open(os.path.join(d, "jobs", jid, rid, "data.csv")) as f:
+            check(sum(1 for line in f if line.startswith("Time,")) == 1, "one header line")
+
+        c.req(f"/api/jobs/{jid}/stop", {})
+        check(wait_for(lambda: not job(c, jid)["running"], 20), "stopped")
+        j = job(c, jid)
+        check(not j["active"] and j["run_info"]["status"] == "stopped", f"run status {j['run_info']['status']}")
+        files = [f["name"] for f in c.req(f"/api/jobs/{jid}/runs/{rid}/files")["files"]]
+        check({"data.csv", "output.log", "run.json"} <= set(files), f"run files {files}")
+        csv = c.req(f"/api/jobs/{jid}/runs/{rid}/file/data.csv")
+        check(isinstance(csv, bytes) and csv.startswith(b"#Procedure"), "download data.csv")
+        check("resuming" in c.req(f"/api/jobs/{jid}/runs/{rid}/log")["log"], "output log")
+
+        print("schedule: start in 3 s, 3 s per run, every 8 s")
+        t0 = time.time()
+        r = c.req("/api/jobs/save", {"name": "sched", "kind": "script", "script": "builtin/simulated_data.py",
+                                     "params": {"interval": 0.2}, "start_at": t0 + 3, "stop_after_s": 3,
+                                     "repeat_s": 8, "start": True})
+        sid = r["id"]
+        time.sleep(1)
+        check(not job(c, sid)["running"] and job(c, sid)["next_start"], "armed, not running yet")
+        check(wait_for(lambda: job(c, sid)["running"], 6), "started at its time")
+        runs = wait_for(lambda: (lambda rs: rs if len(rs) >= 2 else None)(c.req(f"/api/jobs/{sid}/runs")["runs"]), 16)
+        runs = runs or c.req(f"/api/jobs/{sid}/runs")["runs"]
+        check(len(runs) >= 2, f"repeated ({len(runs)} runs)")
+        first = runs[-1]
+        check(first["status"] == "finished" and first["reason"] == "time limit", f"first run ended by its time limit ({first['status']}, {first['reason']})")
+        check(abs(first["started"] - (t0 + 3)) < 2.5, "first run started on time")
+        check(abs((runs[-2]["started"] - first["started"]) - 8) < 2.5, "second run 8 s later")
+        c.req(f"/api/jobs/{sid}/stop", {})
+
+        print("failing script: retries, then fails")
+        r = c.req("/api/scripts/save", {"name": "fail.py", "source": "import gwjob\ngwjob.record(x=1)\nraise RuntimeError('boom')\n"})
+        check(r.get("ref") == "user/fail.py", "save a script")
+        r = c.req("/api/scripts/save", {"name": "bad.py", "source": "def (:\n"})
+        check("syntax error" in r.get("error", ""), "syntax errors are refused")
+        r = c.req("/api/jobs/save", {"name": "fail", "kind": "script", "script": "user/fail.py",
+                                     "retry_delay_s": 1, "max_retries": 2, "start": True})
+        fid = r["id"]
+        j = wait_for(lambda: (lambda j: j if j["run_info"] and j["run_info"]["status"] == "failed" else None)(job(c, fid)), 40)
+        j = j or job(c, fid)
+        check(j["run_info"]["status"] == "failed" and "boom" in (j["run_info"]["reason"] or ""), f"failed: {j['run_info']}")
+        check(j["run_info"]["retries"] == 2 and not j["active"], f"retried twice ({j['run_info']['retries']})")
+        frows = rows(c, fid, j["run"])
+        check(len(frows) == 3, f"each attempt appended its row ({len(frows)})")
+        r = c.req("/api/scripts/delete", {"ref": "user/fail.py"})
+        check("used by" in r.get("error", ""), "a script in use can't be deleted")
+
+        print("plain script with parameters and progress")
+        src = ("import gwjob\nPARAMETERS = {'n': 3, 'label': 'a'}\np = {**PARAMETERS, **gwjob.params}\n"
+               "for i in range(int(p['n'])):\n    gwjob.record(i=i, label=p['label'])\n    gwjob.progress(100*(i+1)/int(p['n']), f'point {i}')\n")
+        c.req("/api/scripts/save", {"name": "plain.py", "source": src})
+        desc = c.req("/api/scripts/user/plain.py/describe")
+        check(desc.get("kind") == "script" and [p["name"] for p in desc["parameters"]] == ["n", "label"], "describe a plain script")
+        r = c.req("/api/jobs/save", {"name": "plain", "kind": "script", "script": "user/plain.py",
+                                     "params": {"n": 5, "label": "b"}, "start": True})
+        pid = r["id"]
+        j = wait_for(lambda: (lambda j: j if j["run_info"] and j["run_info"]["status"] == "finished" else None)(job(c, pid)), 20)
+        j = j or job(c, pid)
+        check(j["run_info"]["status"] == "finished" and not j["active"], "plain script finished")
+        data = c.req(f"/api/jobs/{pid}/runs/{j['run']}/data")
+        check(data["columns"] == ["time", "i", "label"] and len(data["rows"]) == 5, f"plain script data {data['columns']} {len(data['rows'])}")
+        check(j.get("progress", {}).get("message") == "point 4", "progress message")
+
+        print("delete")
+        c.req(f"/api/jobs/{pid}/delete", {})
+        check(not os.path.exists(os.path.join(d, "jobs", pid)), "job directory removed")
+        check(all(j["id"] != pid for j in c.req("/api/jobs")["jobs"]), "job gone")
+        r = c.req(f"/api/jobs/{jid}/runs/{rid}/file/../../../state.json")
+        check(isinstance(r, dict) and r.get("_status") in (400, 404), "no path traversal")
+    finally:
+        stop_server(srv)
+        if not a.keep:
+            shutil.rmtree(d, ignore_errors=True)
+    print(f"\n{'ALL PASSED' if not FAILS else f'{len(FAILS)} FAILED: ' + '; '.join(FAILS)}")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
