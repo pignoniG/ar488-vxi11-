@@ -171,6 +171,10 @@ class ReadTimeout(Exception):
     pass
 
 
+class WriteTimeout(Exception):
+    """The instrument didn't accept a byte in time; the firmware drops the rest."""
+
+
 class AR488Adapter:
     """One AR488 adapter = one GPIB bus. All access is serialised by self.lock."""
 
@@ -337,8 +341,8 @@ class AR488Adapter:
                 raise AdapterError(str(e))
 
     # ---- operations ------------------------------------------------------
-    def write(self, addr, data, end=True):
-        return self._run(self._write, addr, data, end)
+    def write(self, addr, data, end=True, timeout_s=None):
+        return self._run(self._write, addr, data, end, timeout_s)
 
     @staticmethod
     def _escaped_lines(data, line_max):
@@ -355,9 +359,16 @@ class AR488Adapter:
         lines.append(cur)
         return [bytes(l) for l in lines]
 
-    def _write(self, addr, data, end):
+    def _write(self, addr, data, end, timeout_s=None):
         self.ser.reset_input_buffer()
         self._set_addr(addr)
+        # The firmware waits read_tmo_ms for the instrument to accept each byte and
+        # then silently drops the rest of the line. That is whatever the last read
+        # left (200 ms for no-EOI instruments), too short for an instrument that holds
+        # the bus while it settles (HP 3245A), so give writes the client's timeout.
+        if timeout_s:
+            self._set_tmo(timeout_s * 1000)
+        line_budget = self._tmo / 1000 if self._tmo else None
         # The AR488 has no flow control: while it is clocking one line out on
         # GPIB, what follows waits in its serial input buffer (64 bytes on stock
         # firmware) and anything beyond that is dropped. So never have more
@@ -370,6 +381,7 @@ class AR488Adapter:
                      for l in self._escaped_lines(data[i:i + WRITE_CHUNK], 2 * WRITE_CHUNK)]
             budget = 0                         # one line, then sync
         outstanding = 0
+        sent_at = time.monotonic()
         for i, line in enumerate(lines):
             last = i == len(lines) - 1
             if self._eoi != (end and last):
@@ -377,17 +389,28 @@ class AR488Adapter:
             else:
                 cmd = b""
             if outstanding and outstanding + len(cmd) + len(line) + 1 > budget:
-                self._sync()
+                self._write_sync(sent_at, line_budget)
                 outstanding = 0
+            if not outstanding:
+                sent_at = time.monotonic()
             self.ser.write(cmd + line + b"\n")
             self._eoi = end and last if cmd else self._eoi
             outstanding += len(cmd) + len(line) + 1
             if budget == 0:
-                self._sync()
+                self._write_sync(sent_at, line_budget)
                 outstanding = 0
         if outstanding:
-            self._sync()
+            self._write_sync(sent_at, line_budget)
         self._set_eoi(True)
+
+    def _write_sync(self, sent_at, line_budget):
+        """_sync() after writing; a write that took the whole handshake timeout
+        means a byte wasn't accepted and the firmware dropped the rest."""
+        self._sync()
+        took = time.monotonic() - sent_at
+        if line_budget and took >= line_budget:
+            raise WriteTimeout(f"{self.name}: addr {self._addr} didn't accept the data within "
+                               f"{line_budget:.1f} s (busy?); the command was not delivered")
 
     def _sync(self):
         """Barrier: the AR488 executes commands in order, so once it answers
@@ -918,8 +941,8 @@ class GpibDevice(Vxi11.InstrumentDevice):
             self.turn.end(self, self._done)
 
     # --- backend: what actually talks to the instrument (SerialDevice overrides these)
-    def _b_write(self, data, end):
-        self.adapter.write(self.addr, data, end)
+    def _b_write(self, data, end, timeout_s=None):
+        self.adapter.write(self.addr, data, end, timeout_s)
 
     def _b_read(self, timeout_s):
         return self.adapter.read(self.addr, timeout_s)
@@ -936,6 +959,9 @@ class GpibDevice(Vxi11.InstrumentDevice):
         except NotSupported:
             return V.ERR_OPERATION_NOT_SUPPORTED
         except ReadTimeout:
+            return V.ERR_IO_TIMEOUT
+        except WriteTimeout as e:
+            log.warning("%s", e)
             return V.ERR_IO_TIMEOUT
         except AdapterError as e:
             log.error("%s: %s", self.device_name, e)
@@ -959,7 +985,7 @@ class GpibDevice(Vxi11.InstrumentDevice):
             if not ok:
                 return V.ERR_IO_TIMEOUT
             self.pending = b""
-            r = self._guard(self._b_write, opaque_data, end)
+            r = self._guard(self._b_write, opaque_data, end, max(io_timeout, 1) / 1000)
             self.write_ended = end
             if r is not None:
                 self._done = True
@@ -1058,7 +1084,7 @@ class SerialDevice(GpibDevice):
         self.turn = instrument_turn(self.device_name)
         self.write_ended = True
 
-    def _b_write(self, data, end):
+    def _b_write(self, data, end, timeout_s=None):
         self.inst.write(data, end)
 
     def _b_read(self, timeout_s):
