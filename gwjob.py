@@ -53,6 +53,75 @@ def resource(name):
     return f"TCPIP::{host}::{name}::INSTR"
 
 
+def _gateway(command):
+    """Send a command to the gateway itself (inst0) and return its answer."""
+    import pyvisa
+    rm = pyvisa.ResourceManager(os.environ.get("PYVISA_LIBRARY", "@py"))
+    gw = rm.open_resource(f"TCPIP::{host}::inst0::INSTR", timeout=30000)
+    try:
+        reply = gw.query(command).strip()
+    finally:
+        gw.close()
+    if reply.startswith("ERROR"):
+        raise RuntimeError(f"gateway: {reply}")
+    return reply
+
+
+def trigger_group(names):
+    """Trigger several instruments together: a GPIB GET to each listed instrument,
+    back to back on each bus (well under a millisecond apart), buses in parallel;
+    RS-232 instruments get their trigger command. Then read each instrument.
+    Names are aliases or gpibN,addr. The instruments must be set up to take a
+    reading on a bus trigger (HP 3456A: T4 hold; Keithley 2000: :TRIG:SOUR BUS)."""
+    _gateway("TRIGGER " + ",".join(names))
+
+
+def go_to_local(names):
+    """Return instruments to front panel control (GPIB go to local). A bus name
+    (gpib1) returns every instrument on that bus to local."""
+    _gateway("LOCAL " + ",".join(names))
+
+
+def owner(name):
+    """The job that has an instrument to itself ("job: name"), or None."""
+    o = _gateway(f"OWNER? {name}")
+    return None if o == "NONE" else o
+
+
+def wait_stable(read, targets, tolerance_pct=1.0, count=5, interval=1.0, timeout=0.0,
+                tolerance=None):
+    """Wait until readings settle before logging.
+
+    read() returns {name: value}; targets is {name: target value} or
+    {name: (target value, tolerance in %)}. Waits until every value is within its
+    tolerance (tolerance_pct % by default, or the absolute `tolerance` if given) of
+    its target for `count` readings in a row. Shows the progress on the
+    job page. Returns True when settled, False on stop or after `timeout` seconds
+    (0: no limit)."""
+    t_end = time.time() + timeout if timeout else None
+    ok = 0
+    while not should_stop():
+        values = read()
+        bad = []
+        for name, spec in targets.items():
+            target, pct = spec if isinstance(spec, (tuple, list)) else (spec, tolerance_pct)
+            v = values.get(name)
+            tol = tolerance if tolerance is not None else abs(target) * pct / 100
+            if not isinstance(v, (int, float)) or abs(v - target) > tol:
+                bad.append(f"{name} {v!r} (target {target:g})")
+        ok = 0 if bad else ok + 1
+        progress(message=f"waiting for stable readings ({ok}/{count})" + (": " + "; ".join(bad) if bad else ""))
+        if ok >= count:
+            progress(message="stable, logging")
+            return True
+        if t_end and time.time() >= t_end:
+            progress(message="not stable before the time-out")
+            return False
+        if sleep(interval):
+            break
+    return False
+
+
 def should_stop():
     return _stop.is_set()
 
@@ -83,7 +152,11 @@ _columns = None
 def record(**values):
     """Append one row to the run's data.csv. The first call fixes the columns
     (a resumed run keeps the columns already in the file). Every row gets a
-    unix time stamp in the 'time' column unless it brings its own."""
+    unix time stamp in the 'time' column unless it brings its own.
+
+    Numbers are stored at full precision; text is kept as it is, so a raw
+    instrument reply can go in its own column next to the parsed value:
+    record(volts=v, raw="+10.000909E+0")."""
     global _columns
     values.setdefault("time", round(time.time(), 3))
     with _lock:
@@ -98,9 +171,21 @@ def record(**values):
 
 
 def _cell(v):
-    if isinstance(v, float):
-        return repr(v)
-    return v
+    """CSV text of a value: numbers at full precision (numpy ones too, which
+    repr() would write as "np.float64(...)"), text as it is."""
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return int(v)
+    if isinstance(v, (str, bytes)):
+        return v.decode("latin-1") if isinstance(v, bytes) else v
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return str(v)
+    if isinstance(v, int) or (hasattr(v, "dtype") and v.dtype.kind in "iu"):
+        return int(v)
+    return repr(f)
 
 
 def _existing_columns():

@@ -520,6 +520,22 @@ class AR488Adapter:
             self.ser.flush()
         return self._run(f)
 
+    def trigger_group(self, addrs):
+        """Send GET to several addresses in one adapter command (a GET each, back to
+        back: well under a millisecond apart)."""
+        def f():
+            self._cmd("++trg " + " ".join(str(int(a)) for a in addrs))
+            self._sync()
+        return self._run(f)
+
+    def local_all(self):
+        """Return every instrument on the bus to local (REN pulsed off). They go back
+        to remote when next addressed."""
+        def f():
+            self._cmd("++loc all")
+            self._sync()
+        return self._run(f)
+
 
 class NotSupported(Exception):
     pass
@@ -744,6 +760,37 @@ NAME_RE = re.compile(r"^\s*(gpib\d+)\s*,\s*(\d+)\s*(?:,\s*\d+\s*)?$", re.I)
 ALIASES = {}        # alias (lower case) -> "gpibN,addr"; managed by the web UI
 STARTED_AT = time.time()
 LOCAL_NAMER = None  # port -> label for connections from 127.0.0.1 (set by jobs: "job: name")
+JOB_EXCLUSIVE = None  # label -> bool: does that job keep its instruments to itself (set by jobs)
+
+# A running job owns the instruments it uses: other clients get "device locked by
+# another link" (VI_ERROR_RSRC_LOCKED) instead of interleaving commands with it.
+OWNERS = {}           # instrument key -> [owner label, links of the owner using it]
+USED = {}             # job label -> instrument keys it used (owned or shared)
+OWNERS_LOCK = threading.Lock()
+
+
+def owner_of(key):
+    with OWNERS_LOCK:
+        o = OWNERS.get(key)
+        return o[0] if o else None
+
+
+def release_owner(label):
+    """Free every instrument a job owns (its run ended). Returns the keys of the
+    instruments it used."""
+    with OWNERS_LOCK:
+        for k in [k for k, o in OWNERS.items() if o[0] == label]:
+            del OWNERS[k]
+        return sorted(USED.pop(label, ()))
+
+
+def go_to_local(key):
+    """Send go-to-local to one instrument (GTL, or the RS-232 local command)."""
+    if key in SERIALS:
+        SERIALS[key].simple("local")
+    else:
+        m = NAME_RE.match(key)
+        ADAPTERS[m.group(1)].simple(int(m.group(2)), "++loc")
 
 
 # ---- monitoring: per-instrument statistics, traffic trace, recent log -------
@@ -905,6 +952,34 @@ class GpibDevice(Vxi11.InstrumentDevice):
 
     def device_close(self):
         self.turn.drop(self)
+        if getattr(self, "_owns", False):
+            with OWNERS_LOCK:
+                o = OWNERS.get(self.device_name)
+                if o and o[0] == self.client:
+                    o[1] -= 1
+                    if o[1] <= 0:
+                        del OWNERS[self.device_name]
+            self._owns = False
+
+    def _owner_check(self):
+        """None if this link may use the instrument, else the VXI-11 error. A job's
+        link claims the instrument for the job (unless the job shares)."""
+        label = self.client
+        if label.startswith("job: "):
+            with OWNERS_LOCK:
+                USED.setdefault(label, set()).add(self.device_name)
+        if label.startswith("job: ") and (JOB_EXCLUSIVE is None or JOB_EXCLUSIVE(label)):
+            if not getattr(self, "_owns", False):
+                with OWNERS_LOCK:
+                    o = OWNERS.setdefault(self.device_name, [label, 0])
+                    if o[0] == label:
+                        o[1] += 1
+                        self._owns = True
+                        log.info("%s: in use by %s", self.device_name, label)
+        owner = owner_of(self.device_name)
+        if owner and owner != label:
+            return V.ERR_DEVICE_LOCKED_BY_ANOTHER_LINK
+        return None
 
     @property
     def client(self):
@@ -973,7 +1048,7 @@ class GpibDevice(Vxi11.InstrumentDevice):
     def device_write(self, opaque_data, flags, io_timeout):
         log.debug("%s <- %r", self.device_name, opaque_data[:200])
         t0 = time.monotonic()
-        r = self._device_write(opaque_data, flags, io_timeout)
+        r = self._owner_check() or self._device_write(opaque_data, flags, io_timeout)
         self._note("write", t0, sent=opaque_data, r=r)
         return r
 
@@ -995,7 +1070,8 @@ class GpibDevice(Vxi11.InstrumentDevice):
         if self.pending:            # rest of an answer already fetched for this link
             return self._deliver(request_size)
         t0 = time.monotonic()
-        r = self._device_read(request_size, io_timeout)
+        busy = self._owner_check()
+        r = (busy, 0, b"") if busy else self._device_read(request_size, io_timeout)
         self._note("read", t0, got=self.pending if r[0] == V.ERR_NO_ERROR else b"", r=r[0])
         if r[0] != V.ERR_NO_ERROR:
             return r
@@ -1026,6 +1102,10 @@ class GpibDevice(Vxi11.InstrumentDevice):
 
     def device_readstb(self, flags, io_timeout):
         t0 = time.monotonic()
+        busy = self._owner_check()
+        if busy:
+            self._note("stb", t0, r=busy)
+            return busy, 0
         try:
             stb = self._b_stb()
             self._note("stb", t0, got=str(stb).encode())
@@ -1038,6 +1118,9 @@ class GpibDevice(Vxi11.InstrumentDevice):
             return V.ERR_IO_ERROR, 0
 
     def device_clear(self, flags, io_timeout):
+        busy = self._owner_check()
+        if busy:
+            return busy
         self.pending = b""
         self.write_ended = True
         with self._turn(io_timeout) as ok:
@@ -1050,6 +1133,9 @@ class GpibDevice(Vxi11.InstrumentDevice):
         return V.ERR_NO_ERROR if r is None else r
 
     def device_trigger(self, flags, io_timeout):
+        busy = self._owner_check()
+        if busy:
+            return busy
         # a trigger usually produces a reading for this link: take the turn
         with self._turn(io_timeout) as ok:
             if not ok:
@@ -1062,6 +1148,9 @@ class GpibDevice(Vxi11.InstrumentDevice):
         return V.ERR_NO_ERROR if r is None else r
 
     def device_local(self, flags, io_timeout):
+        busy = self._owner_check()
+        if busy:
+            return busy
         t0 = time.monotonic()
         r = self._guard(self._b_simple, "local")
         self._note("local", t0, r=r)
@@ -1135,10 +1224,70 @@ class GatewayInfoDevice(Vxi11.InstrumentDevice):
             with ThreadPoolExecutor(max(1, len(buses))) as pool:     # all buses at once
                 parts = list(pool.map(lambda na: scan(*na), buses))
             self.result = (";".join(parts) if parts else f"ERROR: no interface {want}") + "\n"
+        elif cmd.startswith(("TRIGGER ", "LOCAL ", "OWNER?")):
+            verb, _, args = cmd.partition(" ")
+            if verb == "OWNER?":
+                args = cmd[len("OWNER?"):]
+            names = [n.strip().lower() for n in args.replace(";", ",").split(",") if n.strip()]
+            try:
+                self.result = self._instrument_command(verb, names) + "\n"
+            except (KeyError, AdapterError, ReadTimeout, NotSupported) as e:
+                self.result = f"ERROR: {e}\n"
         else:
-            self.result = "ERROR: supported: *IDN?, INTERFACES?, VERSIONS?, LISTENERS? [gpibN], SERIAL?\n"
+            self.result = ("ERROR: supported: *IDN?, INTERFACES?, VERSIONS?, LISTENERS? [gpibN], "
+                           "SERIAL?, TRIGGER name,..., LOCAL name|gpibN,..., OWNER? name\n")
         self.result = self.result.encode()
         return V.ERR_NO_ERROR
+
+    @property
+    def client(self):
+        addr = getattr(self, "client_address", None)
+        if addr and addr[0].startswith("127.") and LOCAL_NAMER:
+            return LOCAL_NAMER(addr[1]) or addr[0]
+        return addr[0] if addr else "?"
+
+    def _instrument_command(self, verb, names):
+        """TRIGGER: GET to every named instrument (one adapter command per bus, buses
+        in parallel). LOCAL: go to local (a bus name: every instrument on it).
+        OWNER?: the job that owns each instrument, or NONE."""
+        if not names:
+            raise KeyError("no instrument given")
+        reg = IS.Vxi11Server._device_registry
+        if verb == "LOCAL":
+            buses = [n for n in names if n in ADAPTERS]
+            keys = [reg.resolve(n) for n in names if n not in ADAPTERS]
+        else:
+            buses, keys = [], [reg.resolve(n) for n in names]
+        if verb == "OWNER?":
+            return ";".join(owner_of(k) or "NONE" for k in keys)
+        me = self.client
+        busy = [f"{k} ({owner_of(k)})" for k in keys if owner_of(k) not in (None, me)]
+        if busy:
+            return "ERROR: busy: " + ", ".join(busy)
+        if verb == "TRIGGER":
+            per_bus = {}
+            for k in keys:
+                if k in SERIALS:
+                    per_bus.setdefault(k, None)
+                else:
+                    m = NAME_RE.match(k)
+                    per_bus.setdefault(m.group(1), []).append(int(m.group(2)))
+
+            def fire(item):
+                bus, addrs = item
+                if addrs is None:
+                    SERIALS[bus].simple("trigger")
+                else:
+                    ADAPTERS[bus].trigger_group(addrs)
+            with ThreadPoolExecutor(max(1, len(per_bus))) as pool:
+                list(pool.map(fire, per_bus.items()))
+            note("inst0", me, "trigger", ",".join(keys).encode(), b"", None, time.monotonic())
+            return "OK"
+        for k in keys:                              # LOCAL
+            go_to_local(k)
+        for b in buses:
+            ADAPTERS[b].local_all()
+        return "OK"
 
     def device_read(self, request_size, term_char, flags, io_timeout):
         data, self.result = self.result[:request_size], self.result[request_size:]

@@ -263,6 +263,9 @@ def dev_io(dev, op, data=b"", timeout_ms=3000):
     """Run one console operation through the same path as a VXI-11 client.
     Returns (reply bytes or None, stb or None)."""
     V = GW.V
+    owner = GW.owner_of(dev.device_name)
+    if owner and owner != dev.client:
+        raise IOError_(f"busy: in use by {owner}")
     with dev.lock(dev.link_id, 0, 0) as err:
         if err != V.ERR_NO_ERROR:
             raise IOError_(err_text(err))
@@ -987,11 +990,14 @@ class Handler(BaseHTTPRequestHandler):
         raise ValueError(f"unknown request {p}")
 
     # jobs, runs and scripts
-    RUN_RE = re.compile(r"/api/jobs/([0-9a-f]{8})/runs/([\w.-]+)(?:/(data|log|files|file)(?:/(.+))?)?")
+    RUN_RE = re.compile(r"/api/jobs/([0-9a-f]{8})/runs/([\w.-]+?)(?:/(data\.csv|data|log|files|file|notes)(?:/(.+))?)?")
 
     def _jobs_get(self, path, q):
         if path == "/api/jobs":
             return self._send(200, jobs.status())
+        m = re.fullmatch(r"/api/jobs/([0-9a-f]{8})/latest", path)
+        if m:
+            return self._send(200, jobs.latest(m.group(1)))
         m = re.fullmatch(r"/api/jobs/([0-9a-f]{8})/runs", path)
         if m:
             jobs.cfg_of(m.group(1))
@@ -1003,8 +1009,14 @@ class Handler(BaseHTTPRequestHandler):
             if not os.path.isdir(jobs.run_dir(jid, rid)):
                 return self._send(404, {"error": "no such run"})
             if what == "data":
-                return self._send(200, jobs.read_data(jid, rid, int(q.get("offset", 0)),
-                                                      max(1, min(200000, int(q.get("tail", 20000))))))
+                return self._send(200, {**jobs.read_data(jid, rid, int(q.get("offset", 0)),
+                                                         max(1, min(200000, int(q.get("tail", 20000))))),
+                                        "notes": jobs.notes(jid, rid)})
+            if what == "data.csv":
+                since = float(q["since"]) if q.get("since") not in (None, "") else None
+                return self._send(200, jobs.data_csv(jid, rid, since), "text/csv; charset=utf-8")
+            if what == "notes":
+                return self._send(200, {"notes": jobs.notes(jid, rid)})
             if what == "log":
                 return self._send(200, {"log": jobs.log_tail(jid, rid)})
             if what == "files":
@@ -1018,7 +1030,8 @@ class Handler(BaseHTTPRequestHandler):
                 ctype = "text/csv" if fp.endswith(".csv") else "text/plain; charset=utf-8" \
                     if fp.endswith((".log", ".txt", ".json")) else "application/octet-stream"
                 return self._send(200, data, ctype, {"Content-Disposition": f'attachment; filename="{fname}"'})
-            return self._send(200, {**jobs.run_info(jid, rid), "files": jobs.run_files(jid, rid)})
+            return self._send(200, {**jobs.run_info(jid, rid), "files": jobs.run_files(jid, rid),
+                                    "notes": jobs.notes(jid, rid)})
         if path == "/api/scripts":
             return self._send(200, {"scripts": jobs.list_scripts(), "python": jobs.PYTHON})
         m = re.fullmatch(r"/api/scripts/(builtin|user)/([\w.-]+\.py)(/describe)?", path)
@@ -1052,6 +1065,13 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             jobs.delete_run(*m.groups())
             return {"ok": True}
+        m = re.fullmatch(r"/api/jobs/([0-9a-f]{8})/runs/([\w.-]+)/note", p)
+        if m:
+            jid, rid = m.groups()
+            jobs.cfg_of(jid)
+            if not os.path.isdir(jobs.run_dir(jid, rid)):
+                raise ValueError(f"no such run {rid}")
+            return {"ok": True, "notes": jobs.add_note(jid, rid, body.get("text", ""), body.get("t"), who)}
         if p == "/api/scripts/save":
             ref = jobs.save_script(str(body.get("name", "")).strip(), str(body.get("source", "")))
             log.info("script %s saved by %s", ref, who)

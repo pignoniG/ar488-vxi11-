@@ -372,8 +372,12 @@ async function editJob(id) {
     <label class="f">Setup, sent at each start<input id="j-setup" class="mono" value="${esc(j.setup || "")}" placeholder=":SENS:FUNC 'VOLT:DC'"></label>
     <label class="f">Query, every interval<input id="j-query" class="mono" value="${esc(j.query || "")}" placeholder=":FETCH?"></label>
     <label class="f">Interval (s)<input id="j-int" type="number" min="0.2" step="0.1" value="${j.interval_s || 1}"></label>
-    <label class="f">Timeout (s)<input id="j-tmo" type="number" min="0.1" step="0.1" value="${j.timeout_s || 5}"></label></div>
-    <div class="mut" style="margin-top:6px">The first number of each reply is logged; the full reply goes into the CSV. Keithley 2000: query <span class="mono">:FETCH?</span> (<span class="mono">READ?</span> gives error -213 while it measures continuously). HP 3456A: setup <span class="mono">H F1 R1 T4</span>, query <span class="mono">T3</span>.</div></div>
+    <label class="f">Timeout (s)<input id="j-tmo" type="number" min="0.1" step="0.1" value="${j.timeout_s || 5}"></label>
+    <label class="f">Expected reply (regex or len=N)<input id="j-expect" class="mono" value="${esc(j.expect || "")}" placeholder="len=13"></label>
+    <label class="f">Wait until stable at<input id="j-stgt" type="number" step="any" value="${j.settle_target ?? ""}" placeholder="target (empty: no wait)"></label>
+    <label class="f">within (%)<input id="j-stol" type="number" min="0" step="any" value="${j.settle_tol_pct ?? 1}"></label>
+    <label class="f">for readings in a row<input id="j-scnt" type="number" min="0" value="${j.settle_count || 5}"></label></div>
+    <div class="mut" style="margin-top:6px">The first number of each reply is logged; the full reply goes into the CSV. After an error, or a reply that doesn't match the expected one, the setup is sent again and the query repeated. Keithley 2000: query <span class="mono">:FETCH?</span> (<span class="mono">READ?</span> gives error -213 while it measures continuously). HP 3456A: setup <span class="mono">H F1 R1 T4</span>, query <span class="mono">T3</span>.</div></div>
    <div id="j-script" style="margin-top:10px"><div class="form"><label class="f">Script<select id="j-scr" onchange="jobParams()">${SCRIPTS.map(s => `<option value="${esc(s.ref)}"${s.ref === j.script ? " selected" : ""}>${esc(s.name)}${s.builtin ? "" : " (yours)"}</option>`).join("")}</select></label></div>
     <div class="mut" id="j-doc" style="margin:6px 0"></div><div class="form" id="j-params"></div></div>
    <h2 style="margin-top:14px">Schedule</h2><div class="form">
@@ -385,6 +389,8 @@ async function editJob(id) {
     <label class="f">If it fails<select id="j-err"><option value="retry">retry</option><option value="stop">stop</option></select></label>
     <label class="f">Retry after (s)<input id="j-rdel" type="number" min="1" value="${j.retry_delay_s}"></label>
     <label class="f">Retries in a row<input id="j-rmax" type="number" min="0" value="${j.max_retries}"></label></div>
+   <div class="bar" style="margin-top:8px"><label><input type="checkbox" id="j-excl"${j.exclusive === false ? "" : " checked"}> Keep its instruments to itself while it runs (others get "busy")</label>
+    <label><input type="checkbox" id="j-local"${j.local_at_end ? " checked" : ""}> Return its instruments to local at the end</label></div>
    <div class="mut" style="margin-top:6px">Empty start: when you press Start. A job with a start time waits for it once armed. Changes apply from the next run.</div>
    <label class="f" style="margin-top:10px">Notes<textarea id="j-notes" rows="2">${esc(j.notes || "")}</textarea></label>
    <div class="bar" style="margin-top:10px"><button class="pri" onclick="saveJob('${id || ""}', true)">Save and start</button><button onclick="saveJob('${id || ""}', false)">Save</button>
@@ -431,8 +437,10 @@ async function saveJob(id, start) {
   const kind = $("#j-kind").value;
   const body = {id, start, kind, name:$("#j-name").value, notes:$("#j-notes").value,
     start_at:fromDT($("#j-start").value), stop_at:fromDT($("#j-stop").value), repeat_s:durVal("j-rep"), stop_after_s:durVal("j-for"),
-    on_boot:$("#j-boot").value, on_error:$("#j-err").value, retry_delay_s:+$("#j-rdel").value, max_retries:+$("#j-rmax").value};
-  if (kind === "logger") Object.assign(body, {resource:$("#j-res").value, setup:$("#j-setup").value, query:$("#j-query").value, interval_s:+$("#j-int").value, timeout_s:+$("#j-tmo").value});
+    on_boot:$("#j-boot").value, on_error:$("#j-err").value, retry_delay_s:+$("#j-rdel").value, max_retries:+$("#j-rmax").value,
+    exclusive:$("#j-excl").checked, local_at_end:$("#j-local").checked};
+  if (kind === "logger") Object.assign(body, {resource:$("#j-res").value, setup:$("#j-setup").value, query:$("#j-query").value, interval_s:+$("#j-int").value, timeout_s:+$("#j-tmo").value,
+    expect:$("#j-expect").value, settle_target:$("#j-stgt").value, settle_tol_pct:$("#j-stol").value, settle_count:$("#j-stgt").value === "" ? 0 : +$("#j-scnt").value});
   else Object.assign(body, {script:$("#j-scr").value, params:readParams(), procedure:(SCRIPT_DESC[$("#j-scr").value] || {}).class || ""});
   const r = await act(() => api("/api/jobs/save", body), start ? "Saved and started" : "Saved");
   if (r) { $("#jedit").classList.add("hide"); await PAGES_RENDER.jobs.live(); selJob(r.id); }
@@ -465,6 +473,8 @@ async function showRun() {
     <div class="mut" style="margin-top:4px">${r.started ? `Started ${new Date(r.started*1000).toLocaleString([], {hour12:false})}` : ""}${r.ended ? ` · ended ${new Date(r.ended*1000).toLocaleString([], {hour12:false})}` : ""} · ${esc(r.status)}${r.reason ? ": " + esc(r.reason) : ""}${res ? ` · resumed ${res}` : ""}</div>
     <div class="bar" style="margin-top:8px">${files.map(f => `<a class="btn sm" style="font-size:12px;padding:2px 8px;text-decoration:none" href="/api/jobs/${JSEL}/runs/${encodeURIComponent(JRUN)}/file/${f.name.split("/").map(encodeURIComponent).join("/")}">${esc(f.name)} · ${kb(f.bytes)}</a>`).join("")}
     <button class="sm" onclick="showLog()">Output log</button><button class="sm danger" onclick="delRun()">Delete run</button></div>
+    <div id="jnotes" style="margin-top:8px"></div>
+    <div class="bar" style="margin-top:6px"><input id="jnote" placeholder="Note on this run, e.g. lead swapped" style="flex:1;min-width:160px" onkeydown="if(event.key==='Enter')addNote()"><button class="sm" onclick="addNote()">Add note</button></div>
     <pre class="log consolelog hide" id="jlog" style="margin-top:8px"></pre>`;
   JDATA = null;
   await liveRun();
@@ -475,12 +485,14 @@ async function liveRun() {
   let d;
   try { d = await api(`/api/jobs/${JSEL}/runs/${encodeURIComponent(JRUN)}/data?offset=${off}`); } catch (e) { return; }
   if (!JDATA || !off) JDATA = {columns:d.columns, rows:d.rows, offset:d.offset};
+  JDATA.notes = d.notes || [];
+  drawNotes();
   else if (d.rows.length) { JDATA.rows = JDATA.rows.concat(d.rows).slice(-100000); JDATA.offset = d.offset; }
   else JDATA.offset = d.offset;
   const cols = JDATA.columns;
   if (cols.length && (!JX || !cols.includes(JX))) {
     JX = cols.find(c => /^(time|timestamp|elapsed)/i.test(c)) || cols[0];
-    JY = cols.find(c => c !== JX && !/^(time|elapsed|local_time|reply)/i.test(c) && JDATA.rows.some(r => r[cols.indexOf(c)] != null)) || cols.find(c => c !== JX) || cols[0];
+    JY = cols.find(c => c !== JX && !/^(time|elapsed|local_time|reply)/i.test(c) && JDATA.rows.some(r => typeof r[cols.indexOf(c)] === "number")) || cols.find(c => c !== JX) || cols[0];
   }
   const opt = c => `<option>${esc(c)}</option>`;
   if ($("#jx").dataset.cols !== cols.join("\u0001")) {
@@ -499,6 +511,15 @@ async function showLog(refresh) {
     const atEnd = el.scrollTop + el.clientHeight >= el.scrollHeight - 4;
     el.textContent = d.log || "(empty)"; el.classList.remove("hide"); if (atEnd || !refresh) el.scrollTop = el.scrollHeight; } catch (e) {}
 }
+function drawNotes() {
+  const el = $("#jnotes"); if (!el || !JDATA) return;
+  el.innerHTML = JDATA.notes.length ? JDATA.notes.map(n => `<div class="mut" style="font-size:13px"><span class="mono">${esc(new Date(n.t*1000).toLocaleString([], {hour12:false}))}</span> · ${esc(n.text)}</div>`).join("") : "";
+}
+async function addNote() {
+  const inp = $("#jnote"), text = inp.value.trim(); if (!text) return;
+  const r = await act(() => api(`/api/jobs/${JSEL}/runs/${encodeURIComponent(JRUN)}/note`, {text}), "Note added");
+  if (r) { inp.value = ""; JDATA.notes = r.notes; drawNotes(); drawRun(); }
+}
 async function delRun() {
   if (!confirm("Delete this run and its data?")) return;
   if (await act(() => api(`/api/jobs/${JSEL}/runs/${encodeURIComponent(JRUN)}/delete`, {}), "Deleted")) { JRUN = null; await loadRuns(); }
@@ -506,7 +527,7 @@ async function delRun() {
 function drawRun() {
   const c = $("#jchart"); if (!c || !JDATA) return;
   const xi = JDATA.columns.indexOf(JX), yi = JDATA.columns.indexOf(JY);
-  let pts = xi < 0 || yi < 0 ? [] : JDATA.rows.filter(r => r[xi] != null && r[yi] != null).map(r => [r[xi], r[yi]]);
+  let pts = xi < 0 || yi < 0 ? [] : JDATA.rows.filter(r => typeof r[xi] === "number" && typeof r[yi] === "number").map(r => [r[xi], r[yi]]);
   const isTime = pts.length > 0 && pts[0][0] > 1e9 && /time/i.test(JX);
   if (isTime && JWIN) { const from = Date.now()/1000 - JWIN; pts = pts.filter(p => p[0] >= from); }
   const vals = pts.map(p => p[1]), n = vals.length;
@@ -514,9 +535,9 @@ function drawRun() {
   const mn = n ? Math.min(...vals) : null, mx = n ? Math.max(...vals) : null;
   $("#jstats").innerHTML = [["Last", n ? vals[n-1] : null], ["Mean", mean], ["Std dev", sd], ["Min", mn], ["Max", mx], ["Points", n]]
     .map(([k,v]) => `<div class="stat"><span class="mut">${k}</span><b class="mono" style="font-size:16px">${k === "Points" ? v : fmt(v)}</b></div>`).join("");
-  plot(c, pts, isTime);
+  plot(c, pts, isTime, isTime ? JDATA.notes || [] : []);
 }
-function plot(c, pts, isTime) {
+function plot(c, pts, isTime, notes) {
   const dpr = window.devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight;
   c.width = W * dpr; c.height = H * dpr;
   const g = c.getContext("2d"); g.scale(dpr, dpr); g.clearRect(0, 0, W, H);
@@ -549,6 +570,11 @@ function plot(c, pts, isTime) {
     k && pts[k][0] - pts[k - step][0] < gap * step ? g.lineTo(x, y) : g.moveTo(x, y); }
   g.stroke();
   if (n < 200) { g.fillStyle = acc; for (const p of pts) { g.beginPath(); g.arc(X(p[0]), Y(p[1]), 2, 0, 7); g.fill(); } }
+  // run notes: dashed line and text at their time
+  g.strokeStyle = sub; g.fillStyle = sub; g.setLineDash([4, 3]); g.lineWidth = 1; g.textAlign = "left";
+  for (const nt of notes || []) { if (nt.t < x0 || nt.t > x1) continue; const x = Math.round(X(nt.t)) + .5;
+    g.beginPath(); g.moveTo(x, T); g.lineTo(x, H - B); g.stroke(); g.fillText(nt.text.slice(0, 24), Math.min(x + 3, W - 60), T + 10); }
+  g.setLineDash([]);
 }
 function fmt(v) { if (v == null || !isFinite(v)) return "–"; const a = Math.abs(v);
   return a !== 0 && (a < 1e-3 || a >= 1e6) ? v.toExponential(4) : (+v.toPrecision(7)).toString(); }

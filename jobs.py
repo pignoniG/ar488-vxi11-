@@ -128,6 +128,19 @@ def list_runs(jid):
 
 
 # ---- runners -----------------------------------------------------------------
+def _expect_check(spec):
+    """A reply check from "len=N" or a regular expression the whole reply must
+    match; empty: everything passes."""
+    spec = str(spec or "").strip()
+    if not spec:
+        return lambda s: True
+    if spec.startswith("len="):
+        n = int(spec[4:])
+        return lambda s: len(s) == n
+    r = re.compile(spec)
+    return lambda s: r.fullmatch(s) is not None
+
+
 class LoggerRunner(threading.Thread):
     """kind = logger: query at an interval, inside the gateway."""
 
@@ -163,23 +176,47 @@ class LoggerRunner(threading.Thread):
             return
         try:
             tmo = int(float(c.get("timeout_s", 5)) * 1000)
-            if c.get("setup"):
+            expect = _expect_check(c.get("expect", ""))
+
+            def send_setup(why=""):
+                if not c.get("setup"):
+                    return
+                if why:
+                    self._error(f"{why}: sending the setup again")
                 try:
                     W.dev_io(dev, "write", W.unescape(c["setup"]), tmo)
                 except W.IOError_ as e:
                     self._error(f"setup: {e}")
+
+            def query():
+                """(value, reply text); the setup is sent again, and the query
+                repeated once, after an error or a reply that doesn't match."""
+                for attempt in (1, 2):
+                    try:
+                        reply, _ = W.dev_io(dev, "query", W.unescape(c["query"]), tmo)
+                    except W.IOError_ as e:
+                        problem, txt = str(e), ""
+                    else:
+                        txt = (reply or b"").decode("latin-1").strip()
+                        problem = None if expect(txt) else f"unexpected reply {txt[:40]!r}"
+                    if problem is None:
+                        m = FLOAT_RE.search(txt.encode("latin-1"))
+                        return (float(m.group(0)) if m else None), txt
+                    if attempt == 1:
+                        send_setup(problem)
+                self._error(problem)
+                return None, txt
+
+            send_setup()
             interval = max(0.2, float(c.get("interval_s", 1)))
+            settle_n = int(c.get("settle_count") or 0)
+            if settle_n and c.get("settle_target") not in (None, ""):
+                self._settle(query, float(c["settle_target"]), float(c.get("settle_tol_pct") or 1),
+                             settle_n, interval)
             nxt = time.monotonic()
             while not self.stop_ev.is_set():
                 t = now()
-                try:
-                    reply, _ = W.dev_io(dev, "query", W.unescape(c["query"]), tmo)
-                    m = FLOAT_RE.search(reply or b"")
-                    v = float(m.group(0)) if m else None
-                    txt = (reply or b"").decode("latin-1").strip()
-                except W.IOError_ as e:
-                    v, txt = None, ""
-                    self._error(str(e))
+                v, txt = query()
                 self.count += 1
                 self.last_at = t
                 self.last_reply = txt[:80]
@@ -197,6 +234,19 @@ class LoggerRunner(threading.Thread):
         finally:
             dev.device_close()
             self.result = {"status": status, "error": error, "signal": None}
+
+    def _settle(self, query, target, tol_pct, count, interval):
+        """Wait until `count` readings in a row are within tol_pct % of target."""
+        ok, tol = 0, abs(target) * tol_pct / 100
+        prog = os.path.join(os.path.dirname(self.csv_path), "progress.json")
+        while not self.stop_ev.is_set():
+            v, _ = query()
+            ok = ok + 1 if v is not None and abs(v - target) <= tol else 0
+            write_json(prog, {"t": now(), "message": f"waiting for stable readings ({ok}/{count}), last {v}"})
+            if ok >= count:
+                write_json(prog, {"t": now(), "message": "stable, logging"})
+                return
+            self.stop_ev.wait(interval)
 
     def _error(self, msg):
         self.errors += 1
@@ -398,9 +448,20 @@ def save_job(body):
         query = str(body.get("query", "")).strip()
         if not query:
             raise ValueError("Enter the query to send, e.g. :FETCH?")
+        expect = str(body.get("expect", "")).strip()
+        try:
+            _expect_check(expect)
+        except (re.error, ValueError) as e:
+            raise ValueError(f"expected reply: {e}")
+        target = body.get("settle_target")
         c.update(resource=str(body["resource"]).strip(), setup=str(body.get("setup", "")), query=query,
                  interval_s=_num(body, "interval_s", 1, 0.2, 86400, "interval"),
-                 timeout_s=_num(body, "timeout_s", 5, 0.1, 120, "timeout"))
+                 timeout_s=_num(body, "timeout_s", 5, 0.1, 120, "timeout"),
+                 expect=expect,
+                 settle_target=None if target in (None, "") else _num(body, "settle_target", 0, -1e30, 1e30,
+                                                                       "stable target"),
+                 settle_tol_pct=_num(body, "settle_tol_pct", 1, 0, 100, "stable tolerance"),
+                 settle_count=int(_num(body, "settle_count", 0, 0, 10000, "stable readings")))
     elif kind == "script":
         ref = str(body.get("script", ""))
         if not os.path.exists(script_path(ref)):
@@ -421,6 +482,7 @@ def save_job(body):
              retry_delay_s=_num(body, "retry_delay_s", 30, 1, 86400, "retry delay"),
              max_retries=int(_num(body, "max_retries", 10, 0, 100000, "retries")),
              on_boot=body.get("on_boot", "resume"), on_error=body.get("on_error", "retry"),
+             exclusive=bool(body.get("exclusive", True)), local_at_end=bool(body.get("local_at_end", False)),
              notes=str(body.get("notes", ""))[:2000])
     if c["on_boot"] not in ON_BOOT or c["on_error"] not in ON_ERROR:
         raise ValueError("bad on_boot / on_error")
@@ -563,6 +625,30 @@ def _stop_run(jid, rt, reason):
         rt.runner.terminate()
 
 
+def _label(c):
+    return f"job: {c['name']}"
+
+
+def _exclusive_for_label(label):
+    """Gateway hook: does the job with this label keep its instruments to itself?"""
+    c = next((c for c in cfgs() if _label(c) == label), None)
+    return bool(c.get("exclusive", True)) if c else True
+
+
+def _release_instruments(c, run_over):
+    """Free the job's instruments; at the real end of a run, optionally return them
+    to front panel control."""
+    release = getattr(W.GW, "release_owner", None)      # absent in the self-test's stub
+    used = release(_label(c)) if release else []
+    if run_over and c.get("local_at_end") and used:
+        for key in used:
+            try:
+                W.GW.go_to_local(key)
+            except Exception as e:                  # noqa: BLE001
+                log.warning("job %s: go to local %s: %s", c["name"], key, e)
+        log.info("job %s: %s back to local", c["name"], ", ".join(used))
+
+
 def _finish(jid, c, rt):
     """The runner has ended: decide what the run's outcome is and what comes next."""
     res = rt.runner.result or {}
@@ -573,6 +659,10 @@ def _finish(jid, c, rt):
     err = res.get("error")
     if _shutting_down.is_set():
         return                                      # leave run.json as "running": resumed at boot
+    retrying = not rt.stop_reason and (
+        (res.get("signal") and st != "Failed")
+        or (st == "Failed" and c.get("on_error") == "retry" and rt.retries < c.get("max_retries", 10)))
+    _release_instruments(c, not retrying)
     if rt.stop_reason:
         reason = rt.stop_reason
         status = "finished" if reason in ("time limit", "stop time") else "stopped"
@@ -786,17 +876,21 @@ def _pymeasure_version():
     return _pmv.get("v")
 
 
-def _num_or_none(s):
+def _cell(s):
+    """A CSV cell for the API: a number, the text if it isn't one, None if empty."""
+    if s == "":
+        return None
     try:
         return float(s)
     except ValueError:
-        return None
+        return s
 
 
 def read_data(jid, rid, offset=0, tail=20000):
     """New rows of a run's data.csv from byte offset on (comment lines skipped).
-    offset 0 returns the header and the last `tail` rows. Numbers only; other
-    cells are null. Returns {columns, rows, offset, size}."""
+    offset 0 returns the header and the last `tail` rows. Numbers as numbers,
+    text (e.g. raw replies) as strings, empty cells null.
+    Returns {columns, rows, offset, size}."""
     path = os.path.join(run_dir(jid, rid), "data.csv")
     if not os.path.exists(path):
         return {"columns": [], "rows": [], "offset": 0, "size": 0}
@@ -823,10 +917,83 @@ def read_data(jid, rid, offset=0, tail=20000):
         lines = lines[1:]                       # first line may be cut
     rows = []
     for r in csv.reader(l for l in lines if l and not l.startswith("#")):
-        rows.append([_num_or_none(x) for x in r])
+        rows.append([_cell(x) for x in r])
     if offset == 0:
         rows = rows[-tail:]
     return {"columns": columns, "rows": rows, "offset": start + end, "size": size}
+
+
+def _time_index(columns):
+    """Index of the time stamp column ('time' or 'Time'), or 0."""
+    return next((i for i, c in enumerate(columns) if c.strip().lower() == "time"), 0)
+
+
+def data_csv(jid, rid, since=None):
+    """data.csv as plain CSV (header and rows, no # comment lines), only rows with
+    a time stamp >= since (unix seconds) if given."""
+    path = os.path.join(run_dir(jid, rid), "data.csv")
+    out, columns, ti = [], None, 0
+    with open(path, newline="", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if line.startswith("#") or not line.strip():
+                continue
+            if columns is None:
+                columns = next(csv.reader([line]))
+                ti = _time_index(columns)
+                out.append(line if line.endswith("\n") else line + "\n")
+                continue
+            if not line.endswith("\n"):
+                break                           # being written
+            if since is not None:
+                try:
+                    if float(next(csv.reader([line]))[ti]) < since:
+                        continue
+                except (ValueError, IndexError):
+                    continue
+            out.append(line)
+    return "".join(out).encode("utf-8")
+
+
+def latest(jid):
+    """The latest values of a job's current (or last) run: the last row, and per
+    column the last non-empty value with its time stamp."""
+    c = cfg_of(jid)
+    rid = c.get("run") or next(iter(list_runs(jid)), {}).get("id")
+    if not rid:
+        return {"job": jid, "run": None, "columns": [], "row": None, "last": {}}
+    d = read_data(jid, rid, 0, 2000)
+    cols, rows = d["columns"], d["rows"]
+    ti = _time_index(cols) if cols else 0
+    last = {}
+    for r in reversed(rows):
+        for i, col in enumerate(cols):
+            if col not in last and i < len(r) and r[i] is not None and i != ti:
+                last[col] = {"time": r[ti] if ti < len(r) else None, "value": r[i]}
+        if len(last) >= len(cols) - 1:
+            break
+    row = dict(zip(cols, rows[-1])) if rows else None
+    info = run_info(jid, rid)
+    return {"job": jid, "name": c["name"], "run": rid, "status": info.get("status"),
+            "running": running(jid), "columns": cols,
+            "time": row.get(cols[ti]) if row and cols else None, "row": row, "last": last}
+
+
+def notes(jid, rid):
+    """Notes added to a run: [{"t", "text"}] in time order."""
+    return read_json(os.path.join(run_dir(jid, rid), "notes.json"), [])
+
+
+def add_note(jid, rid, text, t=None, who=""):
+    text = str(text).strip()[:500]
+    if not text:
+        raise ValueError("empty note")
+    t = now() if t in (None, "") else float(t)
+    with LOCK:
+        lst = notes(jid, rid)
+        lst.append({"t": t, "text": text, **({"by": who} if who else {})})
+        lst.sort(key=lambda n: n["t"])
+        write_json(os.path.join(run_dir(jid, rid), "notes.json"), lst)
+    return lst
 
 
 def run_files(jid, rid):
@@ -956,6 +1123,8 @@ def start(webui_module, state, cfg=None):
     if not PYTHON:
         log.warning("no python with pymeasure and pyvisa-py found: script jobs can't run "
                     "(logger jobs can). install.sh sets up %s", os.path.join(HERE, "venv"))
+    if hasattr(W.GW, "OWNERS"):
+        W.GW.JOB_EXCLUSIVE = _exclusive_for_label
     with LOCK:
         _migrate_loggers()
         _resume_at_boot()
