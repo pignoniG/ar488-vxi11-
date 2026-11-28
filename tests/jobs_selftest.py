@@ -225,6 +225,37 @@ def main():
         check(data["columns"] == ["time", "i", "label"] and len(data["rows"]) == 5, f"plain script data {data['columns']} {len(data['rows'])}")
         check(j.get("progress", {}).get("message") == "point 4", "progress message")
 
+        print("full precision, raw text, CSV since, latest, notes")
+        src = ("import gwjob, numpy\n"
+               "for i in range(4):\n"
+               "    gwjob.record(time=1000.0 + i, v=numpy.float64(10.000909123456789) + i, v_raw=f'+1{i}.000909E+0')\n")
+        c.req("/api/scripts/save", {"name": "prec.py", "source": src})
+        r = c.req("/api/jobs/save", {"name": "prec", "kind": "script", "script": "user/prec.py", "start": True})
+        qid = r["id"]
+        j = wait_for(lambda: (lambda j: j if j["run_info"] and j["run_info"]["status"] == "finished" else None)(job(c, qid)), 20)
+        j = j or job(c, qid)
+        qrun = j["run"]
+        with open(os.path.join(d, "jobs", qid, qrun, "data.csv")) as f:
+            body = f.read()
+        check("10.00090912345679" in body and "np.float64" not in body, "numpy floats at full precision")
+        data = c.req(f"/api/jobs/{qid}/runs/{qrun}/data")
+        check(data["rows"][0][2] == "+10.000909E+0" and data["rows"][0][1] == 10.00090912345679,
+              f"raw column stays text in the API: {data['rows'][0]}")
+        since = c.req(f"/api/jobs/{qid}/runs/{qrun}/data.csv?since=1002")
+        check(isinstance(since, bytes) and since.decode().splitlines() == [
+            "time,v,v_raw", "1002.0,12.00090912345679,+12.000909E+0", "1003.0,13.00090912345679,+13.000909E+0"],
+            f"data.csv since a time: {since!r}")
+        lt = c.req(f"/api/jobs/{qid}/latest")
+        check(lt["run"] == qrun and lt["row"]["v"] == 13.00090912345679 and lt["last"]["v_raw"]["value"] == "+13.000909E+0",
+              "latest values")
+        r = c.req(f"/api/jobs/{qid}/runs/{qrun}/note", {"t": 1001.5, "text": "lead swapped"})
+        check(r.get("ok") and r["notes"][0]["text"] == "lead swapped", "add a note")
+        data = c.req(f"/api/jobs/{qid}/runs/{qrun}/data")
+        check([n["t"] for n in data["notes"]] == [1001.5], "notes come with the data")
+        r = c.req(f"/api/jobs/{qid}/runs/nosuchrun/note", {"text": "x"})
+        check(r.get("_status") == 400, "note on a missing run is refused")
+        check(job(c, qid)["exclusive"] is True and job(c, qid)["local_at_end"] is False, "instrument options default")
+
         print("delete")
         c.req(f"/api/jobs/{pid}/delete", {})
         check(not os.path.exists(os.path.join(d, "jobs", pid)), "job directory removed")

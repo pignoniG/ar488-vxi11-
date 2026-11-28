@@ -236,7 +236,45 @@ A plain script runs top to bottom with `gwjob.params` (defaults from a
 module-level `PARAMETERS = {...}`), `gwjob.record(**values)` to append a row
 to `data.csv`, `gwjob.should_stop()`, `gwjob.sleep()`, `gwjob.progress()` and
 `gwjob.resumed` (true when continuing after a reboot or an error). See
-`scripts/multi_logger.py`.
+`scripts/multi_logger.py`. `record()` stores numbers at full precision (numpy
+ones too) and text as it is, so a raw reply can sit next to its value:
+`gwjob.record(volts=v, volts_raw=reply)`.
+
+More helpers for scripts:
+
+| helper | what |
+|---|---|
+| `gwjob.trigger_group(["hp3456", "hp3456a"])` | trigger instruments together: a GPIB GET to each, back to back (well under a millisecond apart), buses in parallel; then read each. Set them up to measure on a bus trigger (HP 3456A `T4`, Keithley 2000 `:TRIG:SOUR BUS`) |
+| `gwjob.wait_stable(read, {"hp3456": (10, 1)}, count=5)` | wait until every reading is within its tolerance (%) of its target for `count` readings in a row; shows the progress on the job page |
+| `gwjob.go_to_local(["hp3456", "gpib2"])` | return instruments, or a whole bus, to front panel control |
+| `gwjob.owner("hp3456")` | the job that has an instrument to itself, or None |
+
+**Built-in `multi_logger.py`.** Several instruments into one file. `mode`
+`query` asks each in turn; `trigger` triggers all of them together, then reads
+each (a channel line `hp3456 -` just reads, `k2000 :FETCH?` queries). `setup`
+is sent at the start, after a restart, after a connection error and whenever a
+reply doesn't match `expect` (a regular expression, or `len=N`: an HP 3456A that
+lost power answers in 6-digit format, 12 characters instead of 13), then the
+reading is taken again. `raw` keeps every reply in an `<instrument>_raw` column.
+`settle` (`hp3456 10 1`: 10 V within 1 %) waits for `settle_count` stable
+readings before logging.
+
+**Query logger** jobs have the same: an expected reply (`len=13` or a regular
+expression), the setup sent again after an error or an unexpected reply, and an
+optional wait until the reading is stable at a target before logging.
+
+**Instruments of a running job.** A job has its instruments to itself while it
+runs: other clients' commands are refused (VXI-11 "device locked by another
+link"; NI and Keysight VISA report `VI_ERROR_RSRC_LOCKED`, pyvisa-py reports
+`VI_ERROR_IO`), the console says "busy: in use by job: <name>", and `OWNER?` on
+`inst0` names the job. The latest values are on the API meanwhile
+(`/api/jobs/<job>/latest`). Untick *Keep its instruments to itself* to share
+them. *Return its instruments to local at the end* sends go-to-local to every
+instrument the job used when its run ends (not when it is retried or resumed).
+
+**Notes.** Notes on a run ("lead swapped") are stored with it
+(`notes.json`), listed under the chart and marked on it, and come with the data
+in the API.
 
 Scripts run as the gateway's user (`ar488gw`) with access to the Pi's network
 and the state folder, which is why adding or editing them needs the password.
@@ -286,11 +324,15 @@ job = gw.post(f"{api}/jobs/save", json={
 |---|---|
 | `GET /api/jobs` | `{"jobs": [...], "python", "pymeasure"}`: each job's settings plus `running`, `stopping`, `run` (current run id), `run_info` (its status), `progress`, `next_start`, `retries`, `retry_at`, `data_bytes` and, while running, `pid` |
 | `GET /api/jobs/<job>/runs` | `{"runs": [...]}`: the job's runs, newest first, as in `run.json` |
-| `GET /api/jobs/<job>/runs/<run>` | one run: `run.json` plus its `files` |
-| `GET /api/jobs/<job>/runs/<run>/data?offset=N&tail=M` | `data.csv` as `{"columns", "rows", "offset", "size"}`; numbers, other cells `null`. `offset=0` gives the header and the last `tail` rows (default 20000, at most 200000); pass the returned `offset` next time to get only the rows added since |
+| `GET /api/jobs/<job>/runs/<run>` | one run: `run.json` plus its `files` and `notes` |
+| `GET /api/jobs/<job>/runs/<run>/data?offset=N&tail=M` | `data.csv` as `{"columns", "rows", "offset", "size", "notes"}`; numbers as numbers, text as strings (columns `*_raw` and `reply` always text), empty cells `null`. `offset=0` gives the header and the last `tail` rows (default 20000, at most 200000); pass the returned `offset` next time to get only the rows added since |
 | `GET /api/jobs/<job>/runs/<run>/log` | `{"log": "..."}`: the end of `output.log` (last 64 kB) |
 | `GET /api/jobs/<job>/runs/<run>/files` | `{"files": [{"name", "bytes"}]}` |
 | `GET /api/jobs/<job>/runs/<run>/file/<name>` | download a file of the run, e.g. `data.csv` |
+| `GET /api/jobs/<job>/runs/<run>/data.csv?since=T` | the data as plain CSV (header, no `#` lines), only rows with a time stamp ≥ `T` (Unix seconds); for plotting on a PC while the job runs |
+| `GET /api/jobs/<job>/latest` | the current (or last) run's latest values: `row` (the last row) and `last` (per column, the last value with its time) |
+| `GET /api/jobs/<job>/runs/<run>/notes` | `{"notes": [{"t", "text", "by"}]}` |
+| `POST /api/jobs/<job>/runs/<run>/note` | `{"text": "lead swapped", "t": 1795900000}` (`t` optional: now); returns the notes |
 | `POST /api/jobs/save` | create a job, or change one by giving its `id`; returns `{"id"}`. Fields below; `"start": true` also starts it |
 | `POST /api/jobs/<job>/start` | start it, or arm it if it has a start time |
 | `POST /api/jobs/<job>/stop` | stop the run and disarm the schedule |
@@ -312,6 +354,8 @@ seconds, 0 means none):
 | `kind` | `logger` (default) or `script` |
 | `resource`, `query`, `setup` | logger: instrument (alias, `gpib0,16`, ...), query sent each time, command sent at each start |
 | `interval_s`, `timeout_s` | logger: seconds between queries (0.2 to 86400, default 1) and reply timeout (0.1 to 120, default 5) |
+| `expect` | logger: `len=N` or a regular expression the reply must match; otherwise the setup is sent again and the query repeated |
+| `settle_target`, `settle_tol_pct`, `settle_count` | logger: before logging, wait for `settle_count` readings in a row within `settle_tol_pct` % (default 1) of `settle_target` (empty or 0 readings: no wait) |
 | `script`, `params`, `procedure` | script: reference (`builtin/...` or `user/...`), parameter values `{name: value}`, Procedure class if the file has several |
 | `start_at`, `stop_at` | start at a time; stop for good at a time |
 | `repeat_s` | start a new run every so many seconds (0: once) |
@@ -319,6 +363,8 @@ seconds, 0 means none):
 | `on_boot` | after a gateway restart: `resume` (default, same run), `new` (new run) or `stop` |
 | `on_error` | when a script fails: `retry` (default) or `stop` |
 | `retry_delay_s`, `max_retries` | wait before a retry (1 to 86400, default 30) and retries in a row (default 10) |
+| `exclusive` | true (default): the job has its instruments to itself while it runs |
+| `local_at_end` | true: return the instruments it used to local when a run ends |
 | `notes` | free text, up to 2000 characters |
 | `start` | true: start (or arm) it after saving |
 
@@ -363,6 +409,9 @@ seconds, 0 means none):
 | `VERSIONS?` | AR488 firmware version of each adapter |
 | `SERIAL?` | RS-232 instruments: `asrl0=<port>,19200 8N1` |
 | `LISTENERS?` / `LISTENERS? gpib0` | addresses that acknowledge on the bus, e.g. `gpib0=16;gpib1=9,22`. This is a GPIB-level check, so it finds instruments that answer no queries (HP 3456A). All buses are scanned at once (~0.2 s). A bus with nothing powered on gives an empty list (`gpib2=`). An adapter on old firmware reports `UNSUPPORTED`. |
+| `TRIGGER hp3456,hp3456a` | GPIB GET to each instrument, back to back on each bus, buses in parallel (RS-232: its trigger command). `OK`, or `ERROR: busy: ...` if a job has one of them |
+| `LOCAL hp3456` / `LOCAL gpib1` | go to local (GTL) for instruments, or every instrument on a bus. pyvisa-py has no remote/local control over the network (`control_ren` gives `VI_ERROR_NSUP_OPER`), so send this instead |
+| `OWNER? hp3456,hp3456a` | the job that has each instrument to itself, or `NONE` |
 
 Tested through the gateway (PyVISA/pyvisa-py over the LAN, 2026-11-07, all
 four in parallel as well):
@@ -507,3 +556,11 @@ python3 test_client.py 192.168.1.187 --scan gpib1    # find instruments on bus 1
 
 Firewall note: VXI-11 uses portmapper TCP/UDP 111 plus two dynamic TCP ports.
 No firewall is active on this Pi.
+
+**Connection reliability.** If the first open after a long idle spell fails
+(`VI_ERROR_RSRC_NFOUND` though the Pi answers), retry it or pass a longer
+`open_timeout` (ms) to `open_resource`. Outages of a few minutes where every
+open fails are usually the Pi rebooting: check `journalctl --list-boots`. On
+this Pi the Wi-Fi watchdog (`/usr/local/sbin/wifi-watchdog.sh`) reboots it
+when the mt7921u Wi-Fi adapter hangs; Ethernet avoids that. Jobs on the Pi
+continue their runs after such a reboot.

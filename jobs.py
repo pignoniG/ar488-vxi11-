@@ -889,7 +889,7 @@ def _cell(s):
 def read_data(jid, rid, offset=0, tail=20000):
     """New rows of a run's data.csv from byte offset on (comment lines skipped).
     offset 0 returns the header and the last `tail` rows. Numbers as numbers,
-    text (e.g. raw replies) as strings, empty cells null.
+    text as strings, empty cells null; columns named *_raw or reply stay text.
     Returns {columns, rows, offset, size}."""
     path = os.path.join(run_dir(jid, rid), "data.csv")
     if not os.path.exists(path):
@@ -916,8 +916,9 @@ def read_data(jid, rid, offset=0, tail=20000):
     if offset == 0 and start != hdr_end and lines:
         lines = lines[1:]                       # first line may be cut
     rows = []
+    text_cols = {i for i, c in enumerate(columns) if c.lower().endswith("_raw") or c.lower() == "reply"}
     for r in csv.reader(l for l in lines if l and not l.startswith("#")):
-        rows.append([_cell(x) for x in r])
+        rows.append([(x or None) if i in text_cols else _cell(x) for i, x in enumerate(r)])
     if offset == 0:
         rows = rows[-tail:]
     return {"columns": columns, "rows": rows, "offset": start + end, "size": size}
