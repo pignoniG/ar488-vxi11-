@@ -194,15 +194,8 @@ continues; after that the run is marked failed with the error.
 | anything else | files the script writes in its working directory (the run folder) |
 
 The Jobs page charts any column against any other, and has download links for
-every file of the run. The same data is in the API (open to the LAN like the
-rest of the page):
-
-```
-GET /api/jobs                                   jobs and their state
-GET /api/jobs/<job>/runs                        runs of a job
-GET /api/jobs/<job>/runs/<run>/data?offset=N    data.csv as numbers, from byte N (0: header and last rows)
-GET /api/jobs/<job>/runs/<run>/file/data.csv    any file of the run
-```
+every file of the run. Jobs can also be created, started, stopped and followed
+from other programs: see [Web API](#web-api).
 
 **Writing a script.** A pymeasure procedure is the most convenient: its
 parameters become the job's form, and `emit("results", {...})` rows go into
@@ -250,6 +243,116 @@ and the state folder, which is why adding or editing them needs the password.
 
 `tests/jobs_selftest.py` tests all of this without hardware: it runs the web
 API and the job manager on a scratch folder and port 8091.
+
+## Web API
+
+Everything the web page does goes through a JSON API on the same port, so other
+programs can use it too: `http://gpibpi.local:8080/api/...`.
+
+**Requests and replies.** `GET` for reading, `POST` with a JSON body
+(`Content-Type: application/json`) for everything else. Replies are JSON, except
+file downloads. Errors come back as `{"error": "..."}` with status 400 (bad
+request or value), 403 (not logged in), 404 (no such job, run or file), 502 (the
+adapter failed) or 500.
+
+**Access.** `GET` is open to the LAN. Every `POST` except `/api/login`,
+`/api/logout` and `/api/password` needs a session: log in with the web password
+and send back the `gw_session` cookie. A session lasts 12 hours. The API is plain
+HTTP, so keep it on the LAN or behind a VPN.
+
+```bash
+curl -s http://gpibpi.local:8080/api/jobs
+curl -s -c gw.cookie -H 'Content-Type: application/json' \
+     -d '{"password": "..."}' http://gpibpi.local:8080/api/login
+curl -s -b gw.cookie -H 'Content-Type: application/json' \
+     -d '{}' http://gpibpi.local:8080/api/jobs/1a2b3c4d/stop
+```
+
+```python
+import requests
+
+gw = requests.Session()                      # keeps the session cookie
+api = "http://gpibpi.local:8080/api"
+gw.post(f"{api}/login", json={"password": "..."}).raise_for_status()
+job = gw.post(f"{api}/jobs/save", json={
+    "name": "3456A drift", "kind": "script", "script": "builtin/dmm_logger.py",
+    "params": {"meter": "HP 3456A", "instrument": "hp3456", "interval": 60},
+    "start": True}).json()["id"]
+```
+
+### Jobs and scripts
+
+| request | what |
+|---|---|
+| `GET /api/jobs` | `{"jobs": [...], "python", "pymeasure"}`: each job's settings plus `running`, `stopping`, `run` (current run id), `run_info` (its status), `progress`, `next_start`, `retries`, `retry_at`, `data_bytes` and, while running, `pid` |
+| `GET /api/jobs/<job>/runs` | `{"runs": [...]}`: the job's runs, newest first, as in `run.json` |
+| `GET /api/jobs/<job>/runs/<run>` | one run: `run.json` plus its `files` |
+| `GET /api/jobs/<job>/runs/<run>/data?offset=N&tail=M` | `data.csv` as `{"columns", "rows", "offset", "size"}`; numbers, other cells `null`. `offset=0` gives the header and the last `tail` rows (default 20000, at most 200000); pass the returned `offset` next time to get only the rows added since |
+| `GET /api/jobs/<job>/runs/<run>/log` | `{"log": "..."}`: the end of `output.log` (last 64 kB) |
+| `GET /api/jobs/<job>/runs/<run>/files` | `{"files": [{"name", "bytes"}]}` |
+| `GET /api/jobs/<job>/runs/<run>/file/<name>` | download a file of the run, e.g. `data.csv` |
+| `POST /api/jobs/save` | create a job, or change one by giving its `id`; returns `{"id"}`. Fields below; `"start": true` also starts it |
+| `POST /api/jobs/<job>/start` | start it, or arm it if it has a start time |
+| `POST /api/jobs/<job>/stop` | stop the run and disarm the schedule |
+| `POST /api/jobs/<job>/delete` | delete the job and all its runs |
+| `POST /api/jobs/<job>/runs/<run>/delete` | delete one run |
+| `GET /api/scripts` | `{"scripts": [...], "python"}`: built-in scripts and yours, by reference (`builtin/dmm_logger.py`, `user/my.py`) |
+| `GET /api/scripts/<builtin\|user>/<name>.py` | `{"ref", "source"}` |
+| `GET /api/scripts/<builtin\|user>/<name>.py/describe` | the script's `kind` (`procedure` or `script`), `doc`, `parameters` (name, label, type, default, units, limits or choices) and `columns` |
+| `POST /api/scripts/save` | `{"name": "my.py", "source": "..."}` saves a script of yours (refused on a syntax error); returns `{"ref"}` |
+| `POST /api/scripts/delete` | `{"ref": "user/my.py"}`; refused while a job uses it |
+
+Job fields for `/api/jobs/save` (only `name` is required; times are Unix
+seconds, 0 means none):
+
+| field | what |
+|---|---|
+| `id` | the job to change (8 hex digits); leave out for a new job |
+| `name` | up to 60 characters |
+| `kind` | `logger` (default) or `script` |
+| `resource`, `query`, `setup` | logger: instrument (alias, `gpib0,16`, ...), query sent each time, command sent at each start |
+| `interval_s`, `timeout_s` | logger: seconds between queries (0.2 to 86400, default 1) and reply timeout (0.1 to 120, default 5) |
+| `script`, `params`, `procedure` | script: reference (`builtin/...` or `user/...`), parameter values `{name: value}`, Procedure class if the file has several |
+| `start_at`, `stop_at` | start at a time; stop for good at a time |
+| `repeat_s` | start a new run every so many seconds (0: once) |
+| `stop_after_s` | time limit per run (0: until the script ends or Stop) |
+| `on_boot` | after a gateway restart: `resume` (default, same run), `new` (new run) or `stop` |
+| `on_error` | when a script fails: `retry` (default) or `stop` |
+| `retry_delay_s`, `max_retries` | wait before a retry (1 to 86400, default 30) and retries in a row (default 10) |
+| `notes` | free text, up to 2000 characters |
+| `start` | true: start (or arm) it after saving |
+
+### Instruments and buses
+
+| request | what |
+|---|---|
+| `GET /api/status` | everything the Dashboard shows: buses (adapter, port, firmware, instruments with activity, scan results), RS-232 instruments, clients, Pi health, recent events, and whether you are logged in |
+| `GET /api/trace?since=N` | `{"rows": [...]}`: the Traffic page's operations after sequence number `N` (at most 500) |
+| `GET /api/events` | the event log |
+| `POST /api/io` | console: `{"resource": "k2000", "op": "query", "data": "*IDN?", "timeout_ms": 3000}`. `op` is `write`, `read`, `query`, `stb` (serial poll), `clear`, `trigger` or `local`; `data` takes `\n \r \t \xHH` escapes and gets a `\n` unless `"newline": false`. Returns `{"reply", "reply_hex", "stb", "ms"}`. Goes through the same queue and locks as a VXI-11 client |
+| `POST /api/scan` | find the listening addresses on every bus (`++fndl`); returns `{"scan": {bus: {"addrs", "t", "error"}}}` |
+| `POST /api/identify` | `{"resource": "gpib1,22", "cmd": "ID?"}`: send the identity query (default `*IDN?`) and store the answer; returns `{"idn"}` |
+| `POST /api/instrument` | `{"resource": "gpib1,22", "aliases": "hp3456, dmm", "note": "..."}` sets aliases and note; `"forget": true` removes the instrument's entry |
+| `POST /api/client/disconnect` | `{"id": N}`: drop a VXI-11 client (frees its locks); ids are in `/api/status` |
+
+### Settings and system
+
+| request | what |
+|---|---|
+| `GET /api/config` | the settings in effect: buses, RS-232 instruments, server, config and state file paths, and which values the web page overrides |
+| `GET /api/ports` | the USB serial ports and what uses them |
+| `POST /api/settings` | change settings: `{"server": {"fifo_hold_s", "log_level"}, "interface": {"gpib0": {"port", "baud", "ifc_on_open", "no_eoi", "no_eoi_tmo_ms", "auto_no_eoi"}}}`; any subset. Port and speed need a reopen |
+| `POST /api/settings/reset` | `{"section": "server"}` or a bus or RS-232 name: back to the config file's values |
+| `POST /api/adapter` | `{"bus": "gpib1", "action": "reopen"}`; also `ifc` (pulse IFC) and `store_name` (store the bus name in the adapter's EEPROM). RS-232 instruments: `reopen` |
+| `POST /api/serial/save` | add or change an RS-232 instrument: `name` plus any of `port`, `baud`, `data_bits`, `parity`, `stop_bits`, `flow`, `write_termination`, `read_termination`, `stb_query`, `trigger_cmd`, `local_cmd`, `remote_cmd`, `clear_cmd`, `description` |
+| `POST /api/serial/delete` | `{"name": "..."}` |
+| `POST /api/serial/probe` | `{"port": "/dev/...", "query": "*IDN?"}`: send the query at the common speeds and terminators (8N1) and report the settings that get an answer. Wrong speeds may make the instrument log framing errors |
+| `GET /api/export` | download aliases, notes, settings changes and job definitions as a JSON file |
+| `POST /api/import` | that file's content: restores it (jobs come back stopped) |
+| `POST /api/restart` | restart the gateway (systemd starts it again) |
+| `POST /api/login` | `{"password": "..."}`; sets the `gw_session` cookie |
+| `POST /api/logout` | ends the session |
+| `POST /api/password` | `{"new": "..."}` (at least 6 characters): set the password; changing it needs a session |
 
 ## Gateway queries (`inst0`)
 
