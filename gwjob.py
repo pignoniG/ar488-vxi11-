@@ -30,6 +30,18 @@ resumed = os.environ.get("GW_RESUMED") == "1"   # continuing a run after a reboo
 job_name = os.environ.get("GW_JOB_NAME", "")
 data_path = os.path.join(run_dir, "data.csv")
 
+
+def _run_started():
+    try:
+        with open(os.path.join(run_dir, "run.json")) as f:
+            return float(json.load(f)["started"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return time.time()
+
+
+# when this run first started; a resumed run keeps it, so durations count from here
+run_started = _run_started()
+
 _stop = threading.Event()
 
 

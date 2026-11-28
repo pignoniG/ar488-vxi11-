@@ -19,7 +19,7 @@ class SimulatedData(Procedure):
     DATA_COLUMNS = ["Time", "Elapsed (s)", "Value (V)"]
 
     def execute(self):
-        t0 = time.time()
+        t0 = gwjob.run_started
         n = 0
         while not self.should_stop():
             t = time.time()

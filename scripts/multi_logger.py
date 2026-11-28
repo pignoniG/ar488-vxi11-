@@ -39,8 +39,8 @@ for name, cmd in lines(p["setup"]):
     devs[name].write(cmd)
 time.sleep(1)
 
-t0 = time.time()
-nxt = t0
+t0 = gwjob.run_started
+nxt = time.time()
 channels = list(lines(p["channels"]))
 while not gwjob.should_stop():
     row = {"time": round(time.time(), 3)}

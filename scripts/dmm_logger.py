@@ -50,8 +50,8 @@ class DMMLogger(Procedure):
             self._read = lambda: self.dmm.reading
 
     def execute(self):
-        t0 = time.time()
-        nxt = t0
+        t0 = gwjob.run_started
+        nxt = time.time()
         while not self.should_stop():
             t = time.time()
             self.emit("results", {"Time": round(t, 3), "Elapsed (s)": round(t - t0, 3),

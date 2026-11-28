@@ -157,6 +157,8 @@ def main():
         check(wait_for(lambda: job(c, jid)["running"], 10), "job resumed after restart")
         check(job(c, jid)["run"] == rid, "same run")
         check(wait_for(lambda: len(rows(c, jid, rid)) > n_before + 3, 15), "rows appended to the same file")
+        r = rows(c, jid, rid)
+        check(r[n_before][1] > r[n_before - 1][1], "elapsed time carries on after the resume")
         info = c.req(f"/api/jobs/{jid}/runs/{rid}")
         check(len(info.get("resumes", [])) == 1, f"resume recorded: {info.get('resumes')}")
         with open(os.path.join(d, "jobs", jid, rid, "data.csv")) as f:
