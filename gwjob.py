@@ -53,15 +53,28 @@ def resource(name):
     return f"TCPIP::{host}::{name}::INSTR"
 
 
+_GW = []  # the open inst0 link, kept for the whole run
+
+
 def _gateway(command):
-    """Send a command to the gateway itself (inst0) and return its answer."""
+    """Send a command to the gateway itself (inst0) and return its answer. The
+    link stays open between calls; after a connection error it is opened again
+    and the command sent once more."""
     import pyvisa
-    rm = pyvisa.ResourceManager(os.environ.get("PYVISA_LIBRARY", "@py"))
-    gw = rm.open_resource(f"TCPIP::{host}::inst0::INSTR", timeout=30000)
-    try:
-        reply = gw.query(command).strip()
-    finally:
-        gw.close()
+    for attempt in (1, 2):
+        if not _GW:
+            rm = pyvisa.ResourceManager(os.environ.get("PYVISA_LIBRARY", "@py"))
+            _GW.append(rm.open_resource(f"TCPIP::{host}::inst0::INSTR", timeout=30000))
+        try:
+            reply = _GW[0].query(command).strip()
+            break
+        except pyvisa.errors.VisaIOError as e:
+            try:
+                _GW.pop().close()
+            except Exception:           # noqa: BLE001
+                pass
+            if attempt == 2 or e.error_code == pyvisa.constants.StatusCode.error_timeout:
+                raise
     if reply.startswith("ERROR"):
         raise RuntimeError(f"gateway: {reply}")
     return reply

@@ -1032,21 +1032,26 @@ def log_tail(jid, rid, n=65536):
 def label_for_port(port):
     """The job whose process owns the local TCP port (a connection to the gateway
     from 127.0.0.1), or None."""
-    try:
-        with open("/proc/net/tcp") as f:
-            next(f)
-            inode = None
-            for line in f:
-                p = line.split()
-                ip, _, prt = p[1].partition(":")
-                if ip == "0100007F" and int(prt, 16) == port:
-                    inode = p[9]
-                    break
-    except (OSError, ValueError, IndexError):
+    # Every established socket on 127.0.0.1 with that local port. Closed ones
+    # (TIME_WAIT, inode 0: the portmapper call before each connection, earlier
+    # links) may share the port and come first, so all lines are scanned.
+    inodes = set()
+    for path, ips in (("/proc/net/tcp", ("0100007F",)),
+                      ("/proc/net/tcp6", ("0000000000000000FFFF00000100007F",
+                                          "00000000000000000000000001000000"))):
+        try:
+            with open(path) as f:
+                next(f)
+                for line in f:
+                    p = line.split()
+                    ip, _, prt = p[1].partition(":")
+                    if ip in ips and int(prt, 16) == port and p[3] == "01" and p[9] != "0":
+                        inodes.add(p[9])
+        except (OSError, ValueError, IndexError, StopIteration):
+            pass
+    if not inodes:
         return None
-    if not inode:
-        return None
-    target = f"socket:[{inode}]"
+    targets = {f"socket:[{i}]" for i in inodes}
     with LOCK:
         procs = [(cfg_of(j)["name"], rt.runner.pid) for j, rt in RT.items()
                  if isinstance(rt.runner, ScriptRunner) and rt.runner.pid]
@@ -1054,7 +1059,7 @@ def label_for_port(port):
         try:
             for fd in os.listdir(f"/proc/{pid}/fd"):
                 try:
-                    if os.readlink(f"/proc/{pid}/fd/{fd}") == target:
+                    if os.readlink(f"/proc/{pid}/fd/{fd}") in targets:
                         return f"job: {name}"
                 except OSError:
                     pass
