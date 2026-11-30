@@ -4,7 +4,8 @@
 # Jobs that run scripts need pymeasure; it goes into its own virtualenv in
 # /opt/ar488-vxi11/venv. PYMEASURE overrides where it comes from (a pip
 # requirement: a git URL, a local checkout, or plain "pymeasure" from PyPI).
-# SKIP_VENV=1 leaves an existing virtualenv alone.
+# SKIP_VENV=1 leaves an existing virtualenv alone. NO_MDNS=1 doesn't announce
+# the gateway by mDNS (and removes an earlier announcement).
 set -e
 cd "$(dirname "$0")"
 PYMEASURE="${PYMEASURE:-pymeasure @ git+https://github.com/pignoniG/pymeasure.git@gpibpi}"
@@ -19,6 +20,19 @@ if [ -z "$SKIP_VENV" ] || [ ! -x /opt/ar488-vxi11/venv/bin/python ]; then
     sudo /opt/ar488-vxi11/venv/bin/pip install -q --upgrade "$PYMEASURE" pyvisa-py
 fi
 [ -f /etc/ar488-vxi11.toml ] || sudo cp ar488-vxi11.toml /etc/ar488-vxi11.toml
+# announce the gateway on the LAN (mDNS/DNS-SD); avahi-daemon picks the file up itself
+if [ -n "$NO_MDNS" ]; then
+    sudo rm -f /etc/avahi/services/ar488-vxi11.service
+elif [ -d /etc/avahi/services ]; then
+    # complete file first, then one rename: avahi reloads on any change in that folder
+    python3 avahi/make_service.py /etc/ar488-vxi11.toml > /tmp/ar488-vxi11.avahi.$$
+    sudo install -o root -g root -m 644 /tmp/ar488-vxi11.avahi.$$ /etc/avahi/ar488-vxi11.service.new
+    rm -f /tmp/ar488-vxi11.avahi.$$
+    sudo mv /etc/avahi/ar488-vxi11.service.new /etc/avahi/services/ar488-vxi11.service
+    sudo systemctl reload avahi-daemon 2>/dev/null || true
+else
+    echo "avahi-daemon isn't installed: the gateway won't be announced by mDNS"
+fi
 sudo cp ar488-vxi11.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now rpcbind.socket rpcbind

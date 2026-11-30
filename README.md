@@ -23,6 +23,7 @@ TCPIP::<pi-ip>::k2000::INSTR         # any instrument by an alias set on the web
 | `vxi11_server/` | vendored [python-vxi11-server](https://github.com/coburnw/python-vxi11-server) @52ecfba, patched (see below) |
 | `ar488-vxi11.toml` | config → `/etc/ar488-vxi11.toml` (buses and per-bus options) |
 | `ar488-vxi11.service` | systemd unit (runs as user `ar488gw`, group `dialout`) |
+| `avahi/` | mDNS announcement of the gateway, written to `/etc/avahi/services/` by `install.sh` |
 | `install.sh` | installs to `/opt/ar488-vxi11`, enables rpcbind + the service |
 | `test_client.py` | PyVISA client for testing / scanning a bus over the network |
 | `tests/hw_tests.py` | tests against the bench instruments (parallel use, FIFO, locks, binary, speed) |
@@ -617,6 +618,28 @@ python3 tests/hw_tests.py fifo binary                # selected tests
 python3 test_client.py 192.168.1.187                 # gateway + gpib0,16 *IDN?
 python3 test_client.py 192.168.1.187 --scan gpib1    # find instruments on bus 1
 ```
+
+**Finding the gateway on the network.** Two ways, both without knowing its
+address:
+
+* *VXI-11 broadcast* (portmapper on UDP 111, answered by rpcbind): NI MAX
+  *Find Network Devices*, Keysight Connection Expert, `lxi discover` and
+  pyvisa-py's `list_resources()` find `TCPIP::<pi-ip>::INSTR` (the gateway,
+  `inst0`).
+* *mDNS / DNS-SD*: `install.sh` writes `/etc/avahi/services/ar488-vxi11.service`
+  (from `avahi/`), so avahi-daemon announces "GPIB gateway on <hostname>" as
+  `_vxi-11._tcp` (port 111), `_lxi._tcp` and `_http._tcp` (the web page's port,
+  left out when the page is off). Tools that browse mDNS list it by name with
+  its web page; pyvisa-py does too once `zeroconf` is installed. Run
+  `install.sh` again after changing the web port. `NO_MDNS=1 ./install.sh`
+  removes the announcement.
+
+Both find the gateway, not the instruments behind it: VISA tools build
+`TCPIP::<host>::INSTR` from an announcement, so one per instrument would only
+list the gateway again under other names. Open an instrument by its alias
+(`TCPIP::gpibpi.local::k2000::INSTR`); `inst0` lists the buses
+(`*DEVICE_LIST?`) and the web page the instruments. There is no LXI
+identification page (`/lxi/identification`): LXI tools look for it on port 80.
 
 Firewall note: VXI-11 uses portmapper TCP/UDP 111 plus two dynamic TCP ports.
 No firewall is active on this Pi.

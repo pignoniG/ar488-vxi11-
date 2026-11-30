@@ -1,0 +1,12 @@
+<?xml version="1.0" standalone='no'?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<!-- Written by install.sh from avahi/ar488-vxi11.service.in: announces the
+     gateway on the LAN (mDNS/DNS-SD) for NI MAX, Keysight Connection Expert,
+     lxi-tools and pyvisa-py with zeroconf. NO_MDNS=1 ./install.sh removes it. -->
+<service-group>
+  <name replace-wildcards="yes">GPIB gateway on %h</name>
+  <service>
+    <type>_vxi-11._tcp</type>
+    <port>111</port>
+  </service>
+@WEB@</service-group>
