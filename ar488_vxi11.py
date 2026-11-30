@@ -22,6 +22,7 @@ import threading
 import time
 import collections
 import contextlib
+import ipaddress
 from concurrent.futures import ThreadPoolExecutor
 import tomllib
 
@@ -759,6 +760,49 @@ ADAPTERS = {}       # "gpib0" -> AR488Adapter
 NAME_RE = re.compile(r"^\s*(gpib\d+)\s*,\s*(\d+)\s*(?:,\s*\d+\s*)?$", re.I)
 ALIASES = {}        # alias (lower case) -> "gpibN,addr"; managed by the web UI
 STARTED_AT = time.time()
+# ---- address allowlist ([security] allow) -------------------------------------
+ALLOW_NETS = []         # networks allowed on VXI-11 and the web page
+ALLOW_ACTIVE = False    # False: no [security] allow, everyone is accepted
+_DENIED = {}            # (ip, what) -> last time it was logged
+_DENIED_LOCK = threading.Lock()
+
+
+def set_allow(entries):
+    """[security] allow = ["192.168.1.0/24", ...]. Loopback is always allowed (jobs
+    and the web console use it). A bad entry is skipped and logged, never widened."""
+    global ALLOW_NETS, ALLOW_ACTIVE
+    if isinstance(entries, str):
+        entries = [entries]
+    nets = []
+    for e in entries or []:
+        try:
+            nets.append(ipaddress.ip_network(str(e).strip(), strict=False))
+        except ValueError:
+            log.error("[security] allow: %r is not an address or network; ignored", e)
+    ALLOW_NETS, ALLOW_ACTIVE = nets, bool(entries)
+    if ALLOW_ACTIVE:
+        log.info("access limited to %s and loopback", ", ".join(map(str, nets)) or "nothing")
+
+
+def client_allowed(ip, what="VXI-11"):
+    if not ALLOW_ACTIVE:
+        return True
+    try:
+        a = ipaddress.ip_address(str(ip).split("%")[0])
+        if getattr(a, "ipv4_mapped", None):
+            a = a.ipv4_mapped
+        ok = a.is_loopback or any(a in n for n in ALLOW_NETS)
+    except ValueError:
+        ok = False
+    if not ok:
+        now = time.monotonic()
+        with _DENIED_LOCK:
+            if now - _DENIED.get((ip, what), -1e9) > 600:
+                _DENIED[(ip, what)] = now
+                log.warning("refused %s connection from %s (not in [security] allow)", what, ip)
+    return ok
+
+
 LOCAL_NAMER = None  # port -> label for connections from 127.0.0.1 (set by jobs: "job: name")
 JOB_EXCLUSIVE = None  # label -> bool: does that job keep its instruments to itself (set by jobs)
 
@@ -1403,7 +1447,7 @@ def add_serial(cfg):
 
 
 def load_web_section(path, table="web"):
-    """A table of the config file: [web] (port, bind, enabled, state_dir) or [jobs] (python)."""
+    """A table of the config file: [web], [jobs] or [security]."""
     try:
         with open(path, "rb") as f:
             return tomllib.load(f).get(table, {})
@@ -1427,6 +1471,8 @@ def main():
     RESERVED_PORTS.update(os.path.realpath(str(c.get("port", ""))) for c in serial_cfgs if c.get("port"))
     server_cfg, ifaces = load_config(args.config)
     web_cfg = load_web_section(args.config)
+    set_allow(load_web_section(args.config, "security").get("allow", []))
+    IS.ACCESS_CHECK = client_allowed
     import webui
     state = webui.State(web_cfg.get("state_dir"))
     server_cfg, ifaces = state.apply_overrides(server_cfg, ifaces)
@@ -1482,6 +1528,7 @@ def main():
     except Exception:
         jobs = None
         log.exception("jobs failed to start (VXI-11 keeps running)")
+    webui.configure(web_cfg)
     if web_cfg.get("enabled", True):
         try:
             webui.start(sys.modules[__name__], state, args.config, server_cfg,

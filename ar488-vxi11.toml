@@ -69,6 +69,18 @@ description = "Keithley 2000 (RS-232, Prolific cable)"
 # enabled = true
 # port = 8080
 # bind = "0.0.0.0"
+# login_to_view = false     # true: the whole page needs the password, not only
+#                           # changes, the traffic view, backups and script sources
+# allowed_hosts = []        # extra names the page may be reached by (a DNS name or
+#                           # reverse proxy). IP addresses, this Pi's hostname,
+#                           # hostname.local and localhost always work; others get
+#                           # 403, which blocks DNS-rebinding attacks from websites
+
+# Who may connect, to VXI-11 and to the web page. Default: everyone. Loopback
+# (jobs, the web console) is always allowed. Others are refused and logged.
+# This can't cover rpcbind (port 111, a system service); see the README.
+# [security]
+# allow = ["192.168.1.0/24", "fd00::/8"]
 
 # Jobs (Jobs page). Script jobs run with this python; it needs pymeasure and
 # pyvisa-py. Default: /opt/ar488-vxi11/venv/bin/python, set up by install.sh.

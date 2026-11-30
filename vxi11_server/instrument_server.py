@@ -40,6 +40,10 @@ MAX_RECEIVE_SIZE = 16384
 
 logger = logging.getLogger(__name__)
 
+# ip -> bool, called for every new TCP connection (core and abort channel);
+# None accepts everyone. Set by the gateway from [security] allow.
+ACCESS_CHECK = None
+
 class Error(object):
     '''vxi11 specification error constants'''
     NO_ERROR = vxi11.ERR_NO_ERROR
@@ -178,6 +182,10 @@ class Vxi11Server(socketserver.ThreadingMixIn, rpc.TCPServer):
         rpc.TCPServer.__init__(self, host, prog, vers, port, handler_class)
         self.lid_gen = LockedIncrementer(200)
         return
+
+    def verify_request(self, request, client_address):
+        check = ACCESS_CHECK
+        return check is None or check(client_address[0], "VXI-11")
 
     # move device_class_registry, link_create/delete to CoreHandler?
     def link_create(self, device_name):        

@@ -128,8 +128,10 @@ const canEdit = () => S && S.auth.logged_in;
 const needLogin = () => canEdit() ? "" : `<div class="card" style="margin-bottom:12px"><span class="sub">${S && S.auth.has_password ? "Read-only. <a href='#settings'>Log in</a> to make changes." : "Read-only. <a href='#settings'>Set a password</a> to enable changes."}</span></div>`;
 
 async function refresh() {
+  const wasLocked = !!(S && S.login_required);
   try { S = await api("/api/status"); } catch (e) { $("#topbar").innerHTML = `<span class="pill bad">gateway unreachable</span>`; return; }
   $("#hostname").textContent = `${S.host} · v${S.version}`;
+  if (S.login_required) { $("#topbar").innerHTML = `<span class="pill warn">Log in to view</span>`; if (!wasLocked) route(); return; }
   const n = allInst().length;
   const pl = (k, one, many) => `${k} ${k === 1 ? one : many}`;
   $("#topbar").innerHTML = `<span class="pill ok">Running</span><span class="mut">up ${dur(S.now - S.started)} · ${pl(S.buses.length, "bus", "buses")} · ${pl(n, "instrument", "instruments")} · ${pl(S.clients.length, "client", "clients")}</span>`;
@@ -659,7 +661,8 @@ PAGES_RENDER.traffic = {
   },
   async live() {
     if (TPAUSE) return;
-    try { const d = await api(`/api/trace?since=${TSEQ}`); if (d.rows.length) { TROWS = TROWS.concat(d.rows).slice(-2000); TSEQ = TROWS[TROWS.length-1].seq; } } catch (e) { return; }
+    try { const d = await api(`/api/trace?since=${TSEQ}`); if (d.rows.length) { TROWS = TROWS.concat(d.rows).slice(-2000); TSEQ = TROWS[TROWS.length-1].seq; } }
+    catch (e) { const el = $("#ttab"); if (el && !canEdit()) el.innerHTML = `<tr><td colspan="6" class="mut">Log in on the <a href="#settings">Settings</a> page to see the traffic.</td></tr>`; return; }
     drawTrace();
   }
 };
@@ -689,9 +692,9 @@ PAGES_RENDER.settings = {
   async render() {
     let cfg, ports = []; try { cfg = await api("/api/config"); ports = (await api("/api/ports")).ports; } catch (e) { $("#page").innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
     const A = S.auth, dis = canEdit() ? "" : "disabled";
-    const authCard = !A.has_password ? `<div class="card"><h2>Set a password</h2><div class="sub" style="margin-bottom:8px">Anyone on the network can view this page. Changing anything, including the console, jobs and scripts, needs this password.</div>
+    const authCard = !A.has_password ? `<div class="card"><h2>Set a password</h2><div class="sub" style="margin-bottom:8px">Anyone on the network can view the overview. Changing anything (console, jobs, scripts), the traffic view, the settings backup and your scripts' source need this password (at least 10 characters).</div>
         <div class="bar"><input type="password" id="pw1" placeholder="new password" autocomplete="new-password"><input type="password" id="pw2" placeholder="repeat" autocomplete="new-password"><button class="pri" onclick="setPw()">Set password</button></div><div id="pwmsg"></div></div>`
-      : !A.logged_in ? `<div class="card"><h2>Log in</h2><div class="bar"><input type="password" id="pw" placeholder="password" autocomplete="current-password" onkeydown="if(event.key==='Enter')login()"><button class="pri" onclick="login()">Log in</button></div></div>`
+      : !A.logged_in ? loginCard()
       : `<div class="card"><h2>Logged in</h2><div class="bar"><button onclick="logout()">Log out</button><input type="password" id="pw1" placeholder="new password" autocomplete="new-password"><input type="password" id="pw2" placeholder="repeat" autocomplete="new-password"><button onclick="setPw(true)">Change password</button></div></div>`;
     const sv = cfg.server;
     $("#page").innerHTML = authCard + `<div class="card" style="margin-top:12px"><h2>Gateway</h2><div class="form">
@@ -717,13 +720,14 @@ PAGES_RENDER.settings = {
       ${ports.map(p => `<tr><td class="mono" style="word-break:break-all">${esc(p.path)}</td><td class="mono">${esc(p.dev)}</td><td>${esc(p.used_by) || '<span class="mut">free</span>'}</td></tr>`).join("") || '<tr><td colspan="3" class="mut">No USB serial ports</td></tr>'}</tbody></table></div>
       <div class="mut" style="margin-top:6px">Use the by-id name for RS-232 instruments: it follows the cable to any USB socket. Ports used by RS-232 instruments are never probed for AR488 adapters.</div></div>
       <div class="card" style="margin-top:12px"><h2>Backup</h2><div class="sub" style="margin-bottom:8px">Aliases, instrument notes, settings changed here and job definitions (not their results or scripts). The password isn't included.</div>
-      <div class="bar"><a class="btn" style="text-decoration:none" href="/api/export">Download settings</a><label class="btn">Restore from file<input type="file" accept=".json" class="hide" onchange="importCfg(this)" ${dis}></label></div>
+      <div class="bar">${canEdit() ? `<a class="btn" style="text-decoration:none" href="/api/export">Download settings</a>` : `<button disabled>Download settings</button>`}<label class="btn">Restore from file<input type="file" accept=".json" class="hide" onchange="importCfg(this)" ${dis}></label></div>
       <div class="mut" style="margin-top:8px">Base config: <span class="mono">${esc(cfg.config_file)}</span> · changes made here: <span class="mono">${esc(cfg.state_file)}</span></div></div>`;
   }
 };
+const loginCard = () => `<div class="card"><h2>Log in</h2><div class="bar"><input type="password" id="pw" placeholder="password" autocomplete="current-password" onkeydown="if(event.key==='Enter')login()"><button class="pri" onclick="login()">Log in</button></div></div>`;
 async function setPw(change) {
   const a = $("#pw1").value, b = $("#pw2").value;
-  if (a.length < 6) { toast("Use at least 6 characters", true); return; }
+  if (a.length < 10) { toast("Use at least 10 characters", true); return; }
   if (a !== b) { toast("The passwords don't match", true); return; }
   if (await act(() => api("/api/password", {new:a, change:!!change}), "Password set")) { await refresh(); route(); }
 }
@@ -847,6 +851,7 @@ async function route() {
   $("#title").textContent = PAGES.find(x => x[0] === p)[1];
   $("#nav").classList.remove("open");
   if (!S) await refresh();
+  if (S && S.login_required) { $("#page").innerHTML = loginCard(); return; }
   await PAGES_RENDER[p].render(rest.join("/"));
 }
 window.addEventListener("hashchange", route);
@@ -854,6 +859,7 @@ const LIVE_PAGES = {dashboard:1, instruments:1, clients:1, system:1};
 setInterval(async () => {
   if (document.hidden) return;
   await refresh();
+  if (!S || S.login_required) return;
   if (CUR === "traffic") PAGES_RENDER.traffic.live();
   if (CUR === "jobs") PAGES_RENDER.jobs.live();
 }, 1500);

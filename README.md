@@ -138,10 +138,37 @@ a LAN without internet, and it also works on a phone.
 programs can open `TCPIP::gpibpi::k2000::INSTR`. The alias keeps working if the
 instrument moves to another bus or address; just update it on the page.
 
-**Access:** viewing is open to the LAN. Anything that changes something
+**Access:** the overview is open to the LAN. Anything that changes something
 (settings, console, jobs and scripts, adapter actions, disconnecting clients) needs the
-password. You set it on the Settings page on the first visit; until then
-nothing can be changed. Sessions last 12 hours.
+password, and so do the traffic view, the settings backup and the source of
+your own scripts. You set it on the Settings page on the first visit (at least
+10 characters); until then nothing can be changed. Sessions last 12 hours.
+After 5 wrong passwords from one address within 10 minutes, that address must
+wait 10 minutes; after 20 from all addresses within a minute, everyone waits up
+to a minute. Both are logged.
+
+**Hardening options** (in `/etc/ar488-vxi11.toml`, read at start):
+
+- `[security] allow = ["192.168.1.0/24"]`: only these addresses may connect to
+  VXI-11 and to the web page (others get their connection closed or 403, and a
+  log line). Loopback always works. It can't cover rpcbind on port 111, which
+  is a system service; with nftables, for example:
+  ```
+  table inet gpibgw {
+    chain input { type filter hook input priority 0;
+      tcp dport 111 ip saddr != { 127.0.0.0/8, 192.168.1.0/24 } drop
+      udp dport 111 ip saddr != { 127.0.0.0/8, 192.168.1.0/24 } drop } }
+  ```
+  (these lines cover IPv4; add matching `ip6 saddr` lines if clients use IPv6).
+- `[web] login_to_view = true`: the whole page needs the password.
+- `[web] allowed_hosts = ["gpib.example.lan"]`: other names the page is reached
+  by. IP addresses, the Pi's hostname, `hostname.local` and `localhost` always
+  work. Requests naming anything else get 403. This stops a website you visit
+  from reading the page through DNS rebinding. Changes are also refused when
+  the browser says they come from another site (`Origin`).
+
+The page is plain HTTP: the password crosses the LAN unencrypted. Keep it on
+the LAN or reach it through SSH (`ssh -L 8080:localhost:8080 gpibpi`) or a VPN.
 
 **Storage:** settings changed on the page, aliases, notes, job definitions and the
 password hash are kept in `/var/lib/ar488-vxi11/state.json` (owner-only); job
@@ -290,13 +317,17 @@ programs can use it too: `http://gpibpi.local:8080/api/...`.
 **Requests and replies.** `GET` for reading, `POST` with a JSON body
 (`Content-Type: application/json`) for everything else. Replies are JSON, except
 file downloads. Errors come back as `{"error": "..."}` with status 400 (bad
-request or value), 403 (not logged in), 404 (no such job, run or file), 502 (the
-adapter failed) or 500.
+request or value), 401 (log in to read this), 403 (not logged in, or refused by
+the address, `Host` or `Origin` checks), 404 (no such job, run or file), 429 (too many
+wrong passwords; see `Retry-After`), 502 (the adapter failed) or 500.
 
-**Access.** `GET` is open to the LAN. Every `POST` except `/api/login`,
+**Access.** `GET` is open to the LAN except `/api/trace`, `/api/export` and
+`/api/scripts/user/<name>` (all of them with `[web] login_to_view`). Every `POST` except `/api/login`,
 `/api/logout` and `/api/password` needs a session: log in with the web password
 and send back the `gw_session` cookie. A session lasts 12 hours. The API is plain
-HTTP, so keep it on the LAN or behind a VPN.
+HTTP, so keep it on the LAN or behind a VPN. Programs must send a `Host` that is
+an IP address, the Pi's name or one in `[web] allowed_hosts`, and either no
+`Origin` header or this page's own.
 
 ```bash
 curl -s http://gpibpi.local:8080/api/jobs
@@ -398,7 +429,7 @@ seconds, 0 means none):
 | `POST /api/restart` | restart the gateway (systemd starts it again) |
 | `POST /api/login` | `{"password": "..."}`; sets the `gw_session` cookie |
 | `POST /api/logout` | ends the session |
-| `POST /api/password` | `{"new": "..."}` (at least 6 characters): set the password; changing it needs a session |
+| `POST /api/password` | `{"new": "..."}` (at least 10 characters): set the password; changing it needs a session |
 
 ## Gateway queries (`inst0`)
 
@@ -536,6 +567,8 @@ replies end at normal speed. `no_eoi` can stay set either way.
 7. For the web interface: a registry of open client connections (address,
    links, activity) with a `disconnect()`, and each link's device knows its
    client address.
+8. `ACCESS_CHECK`: an optional address check on every new TCP connection
+   (core and abort channel), used for `[security] allow`.
 
 ## Client examples
 

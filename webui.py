@@ -3,13 +3,19 @@
 Runs inside the gateway process (so it sees live queues, locks and clients) on a
 plain http.server; the page is web/index.html, everything else is a JSON API.
 
-Reading is open to the LAN; anything that changes state (settings, console,
-jobs, adapter actions) needs the password set on the Settings page.
+The overview is open to the LAN (or to [security] allow); the command trace,
+the settings export and user script sources need a login, and so does
+everything with [web] login_to_view = true. Anything that changes state
+(settings, console, jobs, adapter actions) needs the password set on the
+Settings page. Requests must name this Pi in Host (an IP address, its hostname,
+hostname.local or [web] allowed_hosts) and POSTs must come from this page
+(Origin), which stops DNS-rebinding and cross-site requests.
 Changes made here are stored in <state_dir>/state.json on top of the .toml file.
 """
 import collections
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -31,6 +37,9 @@ WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 SESSION_S = 12 * 3600
 PBKDF2_ITER = 120_000
 MAX_BODY = 1 << 20
+MIN_PW = 10                     # new passwords; older shorter ones keep working
+LOCK_N, LOCK_WINDOW_S = 5, 600  # this many wrong passwords from one address ...
+GLOBAL_N, GLOBAL_WINDOW_S = 20, 60  # ... or from everyone together: logins wait
 ALIAS_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
 GW = None                       # the gateway module (ar488_vxi11 running as __main__)
@@ -39,6 +48,11 @@ CONFIG_PATH = None
 SCAN = {}                       # bus -> {"addrs": [...], "t": time, "error": str}
 SESSIONS = {}                   # token -> expiry
 SESSIONS_LOCK = threading.Lock()
+FAILS = {}                      # ip -> deque of wrong-password times
+FAILS_ALL = collections.deque()
+FAILS_LOCK = threading.Lock()
+ALLOWED_HOSTS = set()           # [web] allowed_hosts, besides IPs and this Pi's names
+LOGIN_TO_VIEW = False           # [web] login_to_view
 _neg_ids = iter(range(-1, -(1 << 40), -1))
 LABELS = {}                     # negative link id -> label (console, logger jobs)
 
@@ -138,6 +152,70 @@ def check_password(pw):
         return False
     h = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(p["salt"]), p["iter"])
     return hmac.compare_digest(h.hex(), p["hash"])
+
+
+def login_wait(ip):
+    """Seconds until this address may try a password again (0: now)."""
+    now = time.time()
+    with FAILS_LOCK:
+        while FAILS_ALL and FAILS_ALL[0] < now - GLOBAL_WINDOW_S:
+            FAILS_ALL.popleft()
+        for k in list(FAILS):
+            d = FAILS[k]
+            while d and d[0] < now - LOCK_WINDOW_S:
+                d.popleft()
+            if not d:
+                del FAILS[k]
+        d = FAILS.get(ip, ())
+        wait = d[-LOCK_N] + LOCK_WINDOW_S - now if len(d) >= LOCK_N else 0
+        if len(FAILS_ALL) >= GLOBAL_N:
+            wait = max(wait, FAILS_ALL[-GLOBAL_N] + GLOBAL_WINDOW_S - now)
+        return max(0, wait)
+
+
+def login_failed(ip):
+    now = time.time()
+    with FAILS_LOCK:
+        d = FAILS.setdefault(ip, collections.deque(maxlen=LOCK_N))
+        d.append(now)
+        FAILS_ALL.append(now)
+        n = len(d)
+    if n >= LOCK_N:
+        log.warning("web login: %d wrong passwords from %s, it must wait %d min", n, ip, LOCK_WINDOW_S // 60)
+
+
+def login_ok(ip):
+    with FAILS_LOCK:
+        FAILS.pop(ip, None)
+
+
+def configure(web_cfg):
+    """[web] options that are only read at start."""
+    global LOGIN_TO_VIEW
+    hosts = web_cfg.get("allowed_hosts", [])
+    ALLOWED_HOSTS.clear()
+    ALLOWED_HOSTS.update(str(h).strip().lower().rstrip(".") for h in ([hosts] if isinstance(hosts, str) else hosts))
+    LOGIN_TO_VIEW = bool(web_cfg.get("login_to_view", False))
+
+
+def host_ok(host):
+    """Host header names this Pi: any IP literal (DNS rebinding needs a name),
+    its hostname, hostname.local, localhost or [web] allowed_hosts."""
+    if not host:
+        return True                 # HTTP/1.0 tools; browsers always send it
+    h = host.strip().lower()
+    if h.startswith("["):
+        h = h[1:h.find("]")] if "]" in h else h[1:]
+    elif h.count(":") == 1:
+        h = h.rsplit(":", 1)[0]
+    h = h.rstrip(".")
+    try:
+        ipaddress.ip_address(h)
+        return True
+    except ValueError:
+        pass
+    node = os.uname().nodename.lower()
+    return h in {"localhost", node, node + ".local"} or h in ALLOWED_HOSTS
 
 
 def new_session():
@@ -822,6 +900,29 @@ class Handler(BaseHTTPRequestHandler):
     def _logged_in(self):
         return session_ok(self._cookie("gw_session") or "")
 
+    def _gate(self):
+        """Address allowlist, Host and (for POST) Origin. False: already answered."""
+        ip = self.client_address[0]
+        allowed = getattr(GW, "client_allowed", None)   # absent in the jobs self-test
+        if allowed and not allowed(ip, "web"):
+            self._send(403, {"error": "this address may not use the gateway"})
+            return False
+        host = self.headers.get("Host")
+        if not host_ok(host):
+            log.warning("web: refused Host %r from %s (add it to [web] allowed_hosts)", host, ip)
+            self._send(403, {"error": "unknown host name; add it to [web] allowed_hosts"})
+            return False
+        origin = self.headers.get("Origin")
+        if self.command == "POST" and origin is not None and \
+                (origin == "null" or urlparse(origin).netloc.lower() != (host or "").strip().lower()):
+            log.warning("web: refused POST %s from %s with Origin %r", self.path, ip, origin)
+            self._send(403, {"error": "request from another site"})
+            return False
+        return True
+
+    def _need_login(self):
+        return self._send(401, {"error": "Log in to see this", "login": True})
+
     def _body(self):
         n = int(self.headers.get("Content-Length") or 0)
         if n > MAX_BODY:
@@ -831,16 +932,24 @@ class Handler(BaseHTTPRequestHandler):
 
     # GET
     def do_GET(self):
+        if not self._gate():
+            return
         u = urlparse(self.path)
         q = {k: v[-1] for k, v in parse_qs(u.query).items()}
         try:
             if u.path in ("/", "/index.html"):
                 with open(os.path.join(WEB_DIR, "index.html"), "rb") as f:
                     return self._send(200, f.read(), "text/html; charset=utf-8")
+            logged_in = self._logged_in()
+            auth = {"has_password": has_password(), "logged_in": logged_in}
             if u.path == "/api/status":
-                d = status()
-                d["auth"] = {"has_password": has_password(), "logged_in": self._logged_in()}
-                return self._send(200, d)
+                if LOGIN_TO_VIEW and not logged_in:
+                    return self._send(200, {"host": os.uname().nodename, "version": GW.VERSION,
+                                            "login_required": True, "auth": auth})
+                return self._send(200, {**status(), "auth": auth})
+            if not logged_in and (LOGIN_TO_VIEW or u.path in ("/api/trace", "/api/export")
+                                  or re.fullmatch(r"/api/scripts/user/[^/]+", u.path)):
+                return self._need_login()
             if u.path == "/api/trace":
                 since = int(q.get("since", 0))
                 with GW.TRACE_LOCK:
@@ -871,6 +980,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # POST
     def do_POST(self):
+        if not self._gate():
+            return
         u = urlparse(self.path)
         try:
             body = self._body()
@@ -879,10 +990,17 @@ class Handler(BaseHTTPRequestHandler):
         p = u.path
         try:
             if p == "/api/login":
+                ip = self.client_address[0]
+                wait = login_wait(ip)
+                if wait:
+                    return self._send(429, {"error": f"Too many wrong passwords; try again in {int(wait // 60) + 1} min"},
+                                      headers={"Retry-After": str(int(wait) + 1)})
                 if check_password(str(body.get("password", ""))):
+                    login_ok(ip)
                     tok = new_session()
                     return self._send(200, {"ok": True}, headers={
                         "Set-Cookie": f"gw_session={tok}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_S}"})
+                login_failed(ip)
                 time.sleep(1)
                 return self._send(403, {"error": "Wrong password"})
             if p == "/api/logout":
@@ -893,8 +1011,8 @@ class Handler(BaseHTTPRequestHandler):
                 new = str(body.get("new", ""))
                 if has_password() and not self._logged_in():
                     return self._send(403, {"error": "Log in first"})
-                if len(new) < 6:
-                    return self._send(400, {"error": "Use at least 6 characters"})
+                if len(new) < MIN_PW:
+                    return self._send(400, {"error": f"Use at least {MIN_PW} characters"})
                 set_password(new)
                 tok = new_session()
                 log.info("web password %s from %s", "changed" if body.get("change") else "set",
