@@ -955,6 +955,12 @@ class Handler(BaseHTTPRequestHandler):
                 with GW.TRACE_LOCK:
                     rows = [r for r in GW.TRACE if r["seq"] > since]
                 return self._send(200, {"rows": rows[-500:]})
+            if u.path == "/api/readme":
+                try:
+                    with open(os.path.join(os.path.dirname(WEB_DIR), "README.md"), encoding="utf-8") as f:
+                        return self._send(200, {"text": f.read()})
+                except OSError:
+                    return self._send(404, {"error": "README.md isn't installed next to the gateway (run install.sh)"})
             if u.path == "/api/events":
                 return self._send(200, {"events": list(GW.EVENTS)})
             if u.path == "/api/config":

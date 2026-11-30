@@ -61,6 +61,10 @@ canvas{width:100%;height:280px;display:block}
 button.busy{cursor:progress}button.busy::after{content:" …"}
 .stale{opacity:.45;pointer-events:none}
 a.pill{text-decoration:none}
+.jump{display:flex;gap:4px;flex-wrap:wrap;margin-bottom:12px}
+.md h2{font-size:18px;margin:22px 0 8px}.md h3{font-size:15px;margin:18px 0 6px}.md h4{font-size:14px;margin:14px 0 4px}
+.md p,.md ul,.md ol{margin:6px 0}.md li>p{margin:0}.md code{background:var(--soft);padding:0 4px;border-radius:4px}
+.md table{margin:8px 0}.md pre{margin:8px 0}
 #toast{position:fixed;right:16px;bottom:16px;max-width:420px;z-index:9}
 #toast div{background:var(--card);border:.5px solid var(--line2);border-radius:var(--r);padding:8px 12px;margin-top:6px;display:flex;gap:10px;align-items:flex-start;cursor:pointer}
 #toast div span{flex:1}
@@ -91,9 +95,10 @@ const ICON = {
  traffic:'M4 12h4l2-6 4 12 2-6h4',
  clients:'M8 11a3 3 0 100-6 3 3 0 000 6zM3 20c0-3 2-5 5-5s5 2 5 5M16 11a3 3 0 100-6M18 15c2 .5 3 2.5 3 5',
  settings:'M12 9a3 3 0 100 6 3 3 0 000-6zM12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1',
- system:'M4 5h16v10H4zM9 19h6M12 15v4'};
+ system:'M4 5h16v10H4zM9 19h6M12 15v4',
+ help:'M12 21a9 9 0 100-18 9 9 0 000 18zM9.5 9.5a2.5 2.5 0 015 0c0 1.6-2.5 2-2.5 3.8M12 17v.5'};
 const PAGES = [["dashboard","Dashboard"],["instruments","Instruments"],["console","Console"],["jobs","Jobs"],
- ["traffic","Traffic"],["clients","Clients"],["settings","Settings"],["system","System"]];
+ ["traffic","Traffic"],["clients","Clients"],["settings","Settings"],["system","System"],["help","Help"]];
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const svg = p => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="${p}"/></svg>`;
@@ -125,6 +130,38 @@ async function act(fn, okmsg) {
   catch (e) { toast(e.message, true); }
   finally { if (b) { b.classList.remove("busy"); b.disabled = false; } }
 }
+const jump = id => { const el = document.getElementById(id); if (el) el.scrollIntoView({behavior:"smooth", block:"start"}); };
+const jumpBar = items => `<div class="jump">${items.map(([id, t]) => `<button class="sm" onclick="jump('${id}')">${esc(t)}</button>`).join("")}</div>`;
+/* Markdown subset of the README: headings, paragraphs, lists, tables, code */
+function md(src, top = true) {
+  const inl = t => esc(t).replace(/`([^`]+)`/g, '<code class="mono">$1</code>').replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, a, h) => /^https?:/.test(h) ? `<a href="${h}" target="_blank" rel="noopener">${a}</a>` : a);
+  const L = src.replace(/\r/g, "").split("\n"), out = [], toc = [], item = /^([*-]|\d+\.)\s+/;
+  const start = l => /^```/.test(l) || /^#{1,4}\s/.test(l) || /^\|/.test(l) || item.test(l);
+  let i = 0;
+  while (i < L.length) {
+    const l = L[i];
+    if (!l.trim()) { i++; continue; }
+    if (/^```/.test(l)) { const b = []; i++; while (i < L.length && !/^```/.test(L[i])) b.push(L[i++]); i++;
+      out.push(`<pre class="log consolelog">${esc(b.join("\n"))}</pre>`); continue; }
+    let m = l.match(/^(#{1,4})\s+(.*)/);
+    if (m) { const n = Math.min(4, m[1].length + 1), id = `md-${top ? "" : "s"}${i}`;
+      if (top && m[1].length === 2) toc.push([id, m[2].replace(/`/g, "")]);
+      out.push(`<h${n} id="${id}">${inl(m[2])}</h${n}>`); i++; continue; }
+    if (/^\|/.test(l)) { const rows = []; while (i < L.length && /^\|/.test(L[i])) rows.push(L[i++]);
+      const cells = r => r.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map(c => inl(c.trim().replace(/\\\|/g, "|")));
+      const body = rows.filter((r, k) => k !== 1 || !/^[\s|:-]+$/.test(r));
+      out.push(`<div class="tw"><table><thead><tr>${cells(body[0]).map(c => `<th>${c}</th>`).join("")}</tr></thead><tbody>${body.slice(1).map(r => `<tr>${cells(r).map(c => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`); continue; }
+    if (item.test(l)) { const ol = /^\d/.test(l), items = [];
+      while (i < L.length && (item.test(L[i]) || (/^\s+\S/.test(L[i]) || (!L[i].trim() && i + 1 < L.length && /^\s+\S/.test(L[i + 1]))))) {
+        if (item.test(L[i])) items.push([L[i].replace(item, "")]); else items[items.length - 1].push(L[i].replace(/^ {1,4}/, ""));
+        i++; }
+      out.push(`<${ol ? "ol" : "ul"}>${items.map(x => `<li>${md(x.join("\n"), false).html}</li>`).join("")}</${ol ? "ol" : "ul"}>`); continue; }
+    const p = []; while (i < L.length && L[i].trim() && (!p.length || !start(L[i]))) p.push(L[i++]);
+    out.push(`<p>${inl(p.join(" "))}</p>`);
+  }
+  return {html: out.join(""), toc};
+}
 /* editors with unsaved changes (job, script) */
 function watchDirty(el) {
   el.dataset.dirty = "";
@@ -133,6 +170,11 @@ function watchDirty(el) {
 const unsaved = () => [...document.querySelectorAll("#jedit,#sedit")].some(e => !e.classList.contains("hide") && e.dataset.dirty === "1");
 const discardOk = () => !unsaved() || confirm("Discard your unsaved changes?");
 function closeEditor(id) { if (!discardOk()) return; const el = $("#" + id); el.dataset.dirty = ""; el.classList.add("hide"); }
+document.addEventListener("keydown", e => {
+  if (e.key !== "Escape") return;
+  const open = ["sedit", "jedit", "iedit"].find(id => { const el = $("#" + id); return el && !el.classList.contains("hide"); });
+  if (open === "iedit") $("#iedit").classList.add("hide"); else if (open) closeEditor(open);
+});
 window.addEventListener("beforeunload", e => { if (unsaved()) { e.preventDefault(); e.returnValue = ""; } });
 const ago = t => { if (!t) return "never"; const s = Math.max(0, (Date.now()/1000) - t);
   return s < 2 ? "now" : s < 90 ? `${Math.round(s)} s ago` : s < 5400 ? `${Math.round(s/60)} min ago` : s < 172800 ? `${Math.round(s/3600)} h ago` : `${Math.round(s/86400)} d ago`; };
@@ -250,6 +292,7 @@ async function saveInst(key) {
   $("#iedit").classList.add("hide"); refresh();
 }
 async function forgetInst(key) {
+  if (!confirm(`Forget ${key}? Its aliases and note are removed. It comes back when it's seen on the bus or used.`)) return;
   await act(() => api("/api/instrument", {resource:key, aliases:"", note:"", forget:true}), "Forgotten (it reappears if it's on the bus or used)");
   $("#iedit").classList.add("hide"); refresh();
 }
@@ -725,17 +768,19 @@ PAGES_RENDER.settings = {
   async render() {
     let cfg, ports = []; try { cfg = await api("/api/config"); ports = (await api("/api/ports")).ports; } catch (e) { $("#page").innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
     const A = S.auth, dis = canEdit() ? "" : "disabled";
-    const authCard = !A.has_password ? `<div class="card"><h2>Set a password</h2><div class="sub" style="margin-bottom:8px">Anyone on the network can view the overview. Changing anything (console, jobs, scripts), the traffic view, the settings backup and your scripts' source need this password (at least 10 characters).</div>
+    const authCard = !A.has_password ? `<div class="card" id="st-auth"><h2>Set a password</h2><div class="sub" style="margin-bottom:8px">Anyone on the network can view the overview. Changing anything (console, jobs, scripts), the traffic view, the settings backup and your scripts' source need this password (at least 10 characters).</div>
         <div class="bar"><input type="password" id="pw1" placeholder="new password" autocomplete="new-password"><input type="password" id="pw2" placeholder="repeat" autocomplete="new-password"><button class="pri" onclick="setPw()">Set password</button></div><div id="pwmsg"></div></div>`
-      : !A.logged_in ? loginCard()
-      : `<div class="card"><h2>Logged in</h2><div class="bar"><button onclick="logout()">Log out</button><input type="password" id="pw1" placeholder="new password" autocomplete="new-password"><input type="password" id="pw2" placeholder="repeat" autocomplete="new-password"><button onclick="setPw(true)">Change password</button></div></div>`;
+      : !A.logged_in ? loginCard("st-auth")
+      : `<div class="card" id="st-auth"><h2>Logged in</h2><div class="bar"><button onclick="logout()">Log out</button><input type="password" id="pw1" placeholder="new password" autocomplete="new-password"><input type="password" id="pw2" placeholder="repeat" autocomplete="new-password"><button onclick="setPw(true)">Change password</button></div></div>`;
     const sv = cfg.server;
-    $("#page").innerHTML = authCard + `<div class="card" style="margin-top:12px"><h2>Gateway</h2><div class="form">
+    const jb = jumpBar([["st-auth", "Password"], ["st-gw", "Gateway"], ...cfg.interfaces.map(i => ["st-bus-" + i.name, i.name]),
+      ...(cfg.serial.length ? [["st-rs", "RS-232"]] : []), ["st-rsnew", "Add RS-232"], ["st-ports", "Serial ports"], ["st-backup", "Backup"]]);
+    $("#page").innerHTML = jb + authCard + `<div class="card" id="st-gw" style="margin-top:12px"><h2>Gateway</h2><div class="form">
       <label class="f">FIFO hold time (s)<input id="s-fifo" type="number" min="0" max="60" step="0.1" value="${sv.fifo_hold_s}" ${dis}></label>
       <label class="f">Log level<select id="s-log" ${dis}>${["DEBUG","INFO","WARNING","ERROR"].map(l => `<option ${l === sv.log_level ? "selected" : ""}>${l}</option>`).join("")}</select></label></div>
       <div class="mut" style="margin-top:6px">FIFO hold: how long a client keeps an instrument after a command it reads nothing back for. 0 turns the queue off. ${sv.overridden.length ? "Changed here: " + sv.overridden.join(", ") : ""}</div>
       <div class="bar" style="margin-top:10px"><button class="pri" onclick="saveServer()" ${dis}>Save</button>${sv.overridden.length ? `<button onclick="resetOv('server')" ${dis}>Use config file values</button>` : ""}</div></div>
-      ${cfg.interfaces.map(i => `<div class="card" style="margin-top:12px"><div class="bar" style="justify-content:space-between"><h2 style="margin:0">${esc(i.name)}</h2>
+      ${cfg.interfaces.map(i => `<div class="card" id="st-bus-${esc(i.name)}" style="margin-top:12px"><div class="bar" style="justify-content:space-between"><h2 style="margin:0">${esc(i.name)}</h2>
         <div class="bar"><button class="sm" onclick="adapter('${i.name}','reopen')" ${dis}>Reopen</button><button class="sm" onclick="adapter('${i.name}','ifc')" ${dis}>Pulse IFC</button><button class="sm" onclick="adapter('${i.name}','store_name')" ${dis}>Store name in adapter</button></div></div>
         <div class="form" style="margin-top:8px">
         <label class="f">Port (empty = find by stored name)<input id="i-${i.name}-port" value="${esc(i.port)}" placeholder="/dev/serial/by-id/…" ${dis}></label>
@@ -747,17 +792,17 @@ PAGES_RENDER.settings = {
         ${i.overridden.length ? `<div class="mut" style="margin-top:6px">Changed here: ${i.overridden.join(", ")}</div>` : ""}
         <div class="bar" style="margin-top:10px"><button class="pri" onclick="saveIface('${i.name}')" ${dis}>Save</button>${i.overridden.length ? `<button onclick="resetOv('${i.name}')" ${dis}>Use config file values</button>` : ""}</div></div>`).join("")}
       <datalist id="r-ports">${ports.filter(p => p.kind === "id").map(p => `<option value="${esc(p.path)}">${esc(p.name)}${p.used_by ? " · " + esc(p.used_by) : " · free"}</option>`).join("")}</datalist>
-      ${cfg.serial.map(c => serialForm(c, false, dis)).join("")}
-      ${serialForm({}, true, dis)}
-      <div class="card" style="margin-top:12px"><h2>Serial ports</h2><div class="tw"><table><thead><tr><th>Port</th><th>Device</th><th>Used by</th></tr></thead><tbody>
+      <div id="st-rs"></div>${cfg.serial.map(c => serialForm(c, false, dis)).join("")}
+      <div id="st-rsnew"></div>${serialForm({}, true, dis)}
+      <div class="card" id="st-ports" style="margin-top:12px"><h2>Serial ports</h2><div class="tw"><table><thead><tr><th>Port</th><th>Device</th><th>Used by</th></tr></thead><tbody>
       ${ports.map(p => `<tr><td class="mono" style="word-break:break-all">${esc(p.path)}</td><td class="mono">${esc(p.dev)}</td><td>${esc(p.used_by) || '<span class="mut">free</span>'}</td></tr>`).join("") || '<tr><td colspan="3" class="mut">No USB serial ports</td></tr>'}</tbody></table></div>
       <div class="mut" style="margin-top:6px">Use the by-id name for RS-232 instruments: it follows the cable to any USB socket. Ports used by RS-232 instruments are never probed for AR488 adapters.</div></div>
-      <div class="card" style="margin-top:12px"><h2>Backup</h2><div class="sub" style="margin-bottom:8px">Aliases, instrument notes, settings changed here and job definitions (not their results or scripts). The password isn't included.</div>
+      <div class="card" id="st-backup" style="margin-top:12px"><h2>Backup</h2><div class="sub" style="margin-bottom:8px">Aliases, instrument notes, settings changed here and job definitions (not their results or scripts). The password isn't included.</div>
       <div class="bar">${canEdit() ? `<a class="btn" style="text-decoration:none" href="/api/export">Download settings</a>` : `<button disabled>Download settings</button>`}<label class="btn">Restore from file<input type="file" accept=".json" class="hide" onchange="importCfg(this)" ${dis}></label></div>
       <div class="mut" style="margin-top:8px">Base config: <span class="mono">${esc(cfg.config_file)}</span> · changes made here: <span class="mono">${esc(cfg.state_file)}</span></div></div>`;
   }
 };
-const loginCard = () => `<div class="card"><h2>Log in</h2><div class="bar"><input type="password" id="pw" placeholder="password" autocomplete="current-password" onkeydown="if(event.key==='Enter')login()"><button class="pri" onclick="login()">Log in</button></div></div>`;
+const loginCard = id => `<div class="card"${id ? ` id="${id}"` : ""}><h2>Log in</h2><div class="bar"><input type="password" id="pw" placeholder="password" autocomplete="current-password" onkeydown="if(event.key==='Enter')login()"><button class="pri" onclick="login()">Log in</button></div></div>`;
 async function setPw(change) {
   const a = $("#pw1").value, b = $("#pw2").value;
   if (a.length < 10) { toast("Use at least 10 characters", true); return; }
@@ -874,6 +919,15 @@ async function restart() {
   if (!confirm("Restart the gateway? Connected clients lose their connection.")) return;
   await act(() => api("/api/restart", {}), "Restarting… the page reconnects by itself");
 }
+
+/* ---------------- help ---------------- */
+PAGES_RENDER.help = {
+  async render() {
+    let d; try { d = await api("/api/readme"); } catch (e) { $("#page").innerHTML = `<div class="card err">${esc(e.message)}</div>`; return; }
+    const r = md(d.text);
+    $("#page").innerHTML = `<div class="card" style="margin-bottom:12px"><div class="sub" style="margin-bottom:8px">The gateway's README, as installed on this Pi.</div>${jumpBar(r.toc)}</div><div class="card md">${r.html}</div>`;
+  }
+};
 
 /* ---------------- router ---------------- */
 async function route() {
