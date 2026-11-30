@@ -57,8 +57,13 @@ label.f{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--su
 canvas{width:100%;height:280px;display:block}
 .hide{display:none!important}
 .tabs{display:flex;gap:4px;margin-bottom:12px}
+.tabs button.on{background:var(--accbg);color:var(--acc);border-color:var(--acc)}
+button.busy{cursor:progress}button.busy::after{content:" …"}
+.stale{opacity:.45;pointer-events:none}
+a.pill{text-decoration:none}
 #toast{position:fixed;right:16px;bottom:16px;max-width:420px;z-index:9}
-#toast div{background:var(--card);border:.5px solid var(--line2);border-radius:var(--r);padding:8px 12px;margin-top:6px}
+#toast div{background:var(--card);border:.5px solid var(--line2);border-radius:var(--r);padding:8px 12px;margin-top:6px;display:flex;gap:10px;align-items:flex-start;cursor:pointer}
+#toast div span{flex:1}
 .menu{display:none}
 @media (max-width:760px){.app{grid-template-columns:1fr}nav{position:static;height:auto;border-right:0;border-bottom:.5px solid var(--line);display:none}
 nav.open{display:block}.menu{display:inline-block}main{padding:14px 16px 60px}}
@@ -75,7 +80,7 @@ nav.open{display:block}.menu{display:inline-block}main{padding:14px 16px 60px}}
   <div id="page"></div>
 </main>
 </div>
-<div id="toast"></div>
+<div id="toast" role="status" aria-live="polite"></div>
 <script>
 "use strict";
 const ICON = {
@@ -98,6 +103,8 @@ document.getElementById("nav").insertAdjacentHTML("beforeend",
   PAGES.map(([k,t]) => `<a href="#${k}" id="nav-${k}">${svg(ICON[k])}${t}</a>`).join(""));
 
 async function api(path, body) {
+  if (body !== undefined && S && S.auth && !S.auth.logged_in && !/\/api\/(login|logout|password)$/.test(path))
+    throw new Error(S.auth.has_password ? "Log in first (Settings page)" : "Set a password first (Settings page)");
   const opt = body === undefined ? {} : {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)};
   const r = await fetch(path, opt);
   let d = {};
@@ -107,13 +114,26 @@ async function api(path, body) {
 }
 function toast(msg, bad) {
   const el = document.createElement("div");
-  el.innerHTML = `<span class="${bad ? "err" : ""}">${esc(msg)}</span>`;
-  $("#toast").append(el); setTimeout(() => el.remove(), bad ? 7000 : 3500);
+  el.innerHTML = `<span class="${bad ? "err" : ""}">${esc(msg)}</span>${bad ? '<span class="mut" style="flex:none" aria-label="Dismiss">✕</span>' : ""}`;
+  el.title = "Click to dismiss"; el.onclick = () => el.remove();
+  $("#toast").append(el); setTimeout(() => el.remove(), bad ? 30000 : 3500);
 }
 async function act(fn, okmsg) {
+  const t = window.event && window.event.target, b = t && t.closest ? t.closest("button") : null;
+  if (b) { if (b.classList.contains("busy")) return; b.classList.add("busy"); b.disabled = true; }
   try { const r = await fn(); if (okmsg) toast(typeof okmsg === "function" ? okmsg(r) : okmsg); return r; }
   catch (e) { toast(e.message, true); }
+  finally { if (b) { b.classList.remove("busy"); b.disabled = false; } }
 }
+/* editors with unsaved changes (job, script) */
+function watchDirty(el) {
+  el.dataset.dirty = "";
+  if (!el.dataset.watch) { el.dataset.watch = "1"; const f = () => el.dataset.dirty = "1"; el.addEventListener("input", f); el.addEventListener("change", f); }
+}
+const unsaved = () => [...document.querySelectorAll("#jedit,#sedit")].some(e => !e.classList.contains("hide") && e.dataset.dirty === "1");
+const discardOk = () => !unsaved() || confirm("Discard your unsaved changes?");
+function closeEditor(id) { if (!discardOk()) return; const el = $("#" + id); el.dataset.dirty = ""; el.classList.add("hide"); }
+window.addEventListener("beforeunload", e => { if (unsaved()) { e.preventDefault(); e.returnValue = ""; } });
 const ago = t => { if (!t) return "never"; const s = Math.max(0, (Date.now()/1000) - t);
   return s < 2 ? "now" : s < 90 ? `${Math.round(s)} s ago` : s < 5400 ? `${Math.round(s/60)} min ago` : s < 172800 ? `${Math.round(s/3600)} h ago` : `${Math.round(s/86400)} d ago`; };
 const dur = s => { s = Math.round(s); const d = Math.floor(s/86400), h = Math.floor(s%86400/3600), m = Math.floor(s%3600/60);
@@ -125,16 +145,22 @@ const instName = i => i.aliases.length ? i.aliases[0] : (i.idn ? i.idn.split(","
 const allInst = () => S ? S.buses.flatMap(b => b.instruments.map(i => ({...i, bus:b.name}))).concat((S.serial || []).map(i => ({...i, bus:"rs232"}))) : [];
 const BAUDS = [300, 600, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200];
 const canEdit = () => S && S.auth.logged_in;
+let LASTOK = 0;
+const authPill = () => S.auth.logged_in ? `<a class="pill ok" href="#settings" title="Settings: log out or change the password">Logged in</a>`
+  : `<a class="pill warn" href="#settings" title="Changes need the password">${S.auth.has_password ? "Read-only · Log in" : "Read-only · Set a password"}</a>`;
 const needLogin = () => canEdit() ? "" : `<div class="card" style="margin-bottom:12px"><span class="sub">${S && S.auth.has_password ? "Read-only. <a href='#settings'>Log in</a> to make changes." : "Read-only. <a href='#settings'>Set a password</a> to enable changes."}</span></div>`;
 
 async function refresh() {
   const wasLocked = !!(S && S.login_required);
-  try { S = await api("/api/status"); } catch (e) { $("#topbar").innerHTML = `<span class="pill bad">gateway unreachable</span>`; return; }
+  try { S = await api("/api/status"); LASTOK = Date.now() / 1000; $("#page").classList.remove("stale"); }
+  catch (e) { $("#topbar").innerHTML = `<span class="pill bad">Gateway unreachable</span><span class="mut">retrying · last contact ${LASTOK ? hms(LASTOK) : "never"}</span>`;
+    if (S) $("#page").classList.add("stale"); return; }
   $("#hostname").textContent = `${S.host} · v${S.version}`;
   if (S.login_required) { $("#topbar").innerHTML = `<span class="pill warn">Log in to view</span>`; if (!wasLocked) route(); return; }
+  if (wasLocked) route();
   const n = allInst().length;
   const pl = (k, one, many) => `${k} ${k === 1 ? one : many}`;
-  $("#topbar").innerHTML = `<span class="pill ok">Running</span><span class="mut">up ${dur(S.now - S.started)} · ${pl(S.buses.length, "bus", "buses")} · ${pl(n, "instrument", "instruments")} · ${pl(S.clients.length, "client", "clients")}</span>`;
+  $("#topbar").innerHTML = `<span class="pill ok">Running</span><span class="mut">up ${dur(S.now - S.started)} · ${pl(S.buses.length, "bus", "buses")} · ${pl(n, "instrument", "instruments")} · ${pl(S.clients.length, "client", "clients")}</span>${authPill()}`;
   if (LIVE_PAGES[CUR] && PAGES_RENDER[CUR].live) PAGES_RENDER[CUR].live();
 }
 
@@ -243,8 +269,8 @@ PAGES_RENDER.console = {
       <label class="f" style="flex-direction:row;align-items:center;gap:6px;padding-bottom:6px"><input type="checkbox" id="c-nl" checked>append \\n</label></div>
       <div class="bar" style="margin-top:10px"><input id="c-cmd" class="mono" style="flex:1;min-width:200px" placeholder="*IDN?" autocomplete="off"><button class="pri" onclick="cio('query')">Query</button><button onclick="cio('write')">Write</button><button onclick="cio('read')">Read</button></div>
       <div class="bar" style="margin-top:8px"><button class="sm" onclick="cio('stb')">Serial poll</button><button class="sm" onclick="cio('clear')">Device clear</button><button class="sm" onclick="cio('trigger')">Trigger</button><button class="sm" onclick="cio('local')">Go to local</button>
-      <span style="flex:1"></span><label class="mut"><input type="checkbox" id="c-hex" ${HEX ? "checked" : ""} onchange="HEX=this.checked;drawCon()"> hex</label><button class="sm" onclick="CONLOG=[];drawCon()">Clear</button></div>
-      <div class="mut" style="margin-top:6px">Escapes: \\n \\r \\t \\xHH. Goes through the same queue and locks as every other client.</div></div>
+      <span style="flex:1"></span><label class="mut"><input type="checkbox" id="c-hex" ${HEX ? "checked" : ""} onchange="HEX=this.checked;drawCon()"> hex</label><button class="sm" onclick="CONLOG=[];drawCon()">Clear log</button></div>
+      <div class="mut" style="margin-top:6px">Enter = query · Shift+Enter = write · ↑ ↓ = history · escapes \\n \\r \\t \\xHH. Goes through the same queue and locks as every other client.</div></div>
       <div class="card" style="margin-top:12px"><div class="consolelog log" id="c-log"></div></div>`;
     if (arg) $("#c-res").value = arg;
     $("#c-cmd").addEventListener("keydown", e => {
@@ -259,20 +285,22 @@ let CONLOG = [];
 function drawCon() {
   const el = $("#c-log"); if (!el) return;
   el.innerHTML = CONLOG.map(l => `<div><span class="mut">${l.t} ${esc(l.res)}</span> ${l.out !== null ? `<span style="color:var(--acc)">&gt; ${esc(l.out)}</span>` : ""}${l.op !== "query" && l.op !== "write" ? `<span class="sub">[${esc(l.op)}]</span>` : ""}
-   ${l.err ? `<span class="err">${esc(l.err)}</span>` : l.reply !== null ? `<br>${HEX ? esc(l.hex) : esc(l.reply.replace(/[\x00-\x09\x0b-\x1f\x7f-\xff]/g, c => "\\x" + c.charCodeAt(0).toString(16).padStart(2, "0")))}` : l.stb !== null ? ` status byte ${l.stb} (0x${l.stb.toString(16)}, bits ${[...Array(8).keys()].filter(b => l.stb >> b & 1).join(",") || "none"})` : " ok"}
-   <span class="mut">${l.ms ? l.ms + " ms" : ""}</span></div>`).join("") || '<span class="mut">Replies appear here. Enter = query, Shift+Enter = write, ↑ = history.</span>';
+   ${l.pending ? `<span class="mut">waiting for the instrument… (timeout ${l.tmo} ms)</span>` : l.err ? `<span class="err">${esc(l.err)}</span>` : l.reply !== null ? `<br>${HEX ? esc(l.hex) : esc(l.reply.replace(/[\x00-\x09\x0b-\x1f\x7f-\xff]/g, c => "\\x" + c.charCodeAt(0).toString(16).padStart(2, "0")))}` : l.stb !== null ? ` status byte ${l.stb} (0x${l.stb.toString(16)}, bits ${[...Array(8).keys()].filter(b => l.stb >> b & 1).join(",") || "none"})` : " ok"}
+   <span class="mut">${l.ms ? l.ms + " ms" : ""}</span></div>`).join("") || '<span class="mut">Replies appear here.</span>';
   el.scrollTop = el.scrollHeight;
 }
 async function cio(op) {
   const res = $("#c-res").value, cmd = $("#c-cmd").value;
   if ((op === "query" || op === "write") && !cmd) { toast("Enter a command first", true); return; }
-  const entry = {t:new Date().toLocaleTimeString([], {hour12:false}), res, op, out:(op === "query" || op === "write") ? cmd : null, reply:null, stb:null, err:null};
+  const tmo = +$("#c-tmo").value;
+  const entry = {t:new Date().toLocaleTimeString([], {hour12:false}), res, op, out:(op === "query" || op === "write") ? cmd : null, reply:null, stb:null, err:null, pending:true, tmo};
   if (entry.out !== null) { if (HIST[HIST.length-1] !== cmd) HIST.push(cmd); HPOS = HIST.length; }
+  CONLOG.push(entry); if (CONLOG.length > 500) CONLOG.shift(); drawCon();
   try {
-    const r = await api("/api/io", {resource:res, op, data:cmd, newline:$("#c-nl").checked, timeout_ms:+$("#c-tmo").value});
+    const r = await api("/api/io", {resource:res, op, data:cmd, newline:$("#c-nl").checked, timeout_ms:tmo});
     Object.assign(entry, {reply:r.reply, hex:r.reply_hex, stb:r.stb, ms:r.ms});
   } catch (e) { entry.err = e.message; }
-  CONLOG.push(entry); if (CONLOG.length > 500) CONLOG.shift(); drawCon();
+  entry.pending = false; drawCon();
   if (op === "query" || op === "write") $("#c-cmd").select();
 }
 
@@ -326,8 +354,9 @@ PAGES_RENDER.jobs = {
   }
 };
 async function jobTab(t) {
+  if (t !== JTAB && !discardOk()) return;
   JTAB = t;
-  ["jobs", "scripts"].forEach(k => $("#jt-" + k).classList.toggle("pri", k === t));
+  ["jobs", "scripts"].forEach(k => $("#jt-" + k).classList.toggle("on", k === t));
   if (t === "scripts") return renderScripts();
   $("#jpage").innerHTML = `<div class="card tw"><div class="bar" style="justify-content:space-between;margin-bottom:6px"><h2 style="margin:0">Jobs</h2><button onclick="editJob()">New job</button></div>
     <table><thead><tr><th>Name</th><th>What</th><th>Schedule</th><th>Status</th><th>Current run</th><th></th></tr></thead><tbody id="jtab"></tbody></table><div class="mut" id="jfoot" style="margin-top:6px"></div></div>
@@ -347,7 +376,7 @@ function drawJobs() {
     const msg = (j.progress && j.running && j.progress.message) || (j.kind === "logger" && j.running ? j.last_reply : "") || (!j.running && r.reason) || "";
     return `<tr style="${j.id === JSEL ? "background:var(--soft)" : ""}"><td><a href="javascript:selJob('${j.id}')">${esc(j.name)}</a></td><td>${jobWhat(j)}</td><td class="mut">${esc(schedText(j))}</td>
       <td>${jobState(j)}${err}<div class="mut">${esc(msg)}</div></td><td class="mut">${cur}</td>
-      <td><div class="bar" style="gap:4px;justify-content:flex-end">${j.active || j.running ? `<button class="sm" onclick="jobAct('${j.id}','stop')">Stop</button>` : `<button class="sm" onclick="jobAct('${j.id}','start')">${j.start_at && j.start_at > S.now ? "Arm" : "Start"}</button>`}
+      <td><div class="bar" style="gap:4px;justify-content:flex-end">${j.active || j.running ? `<button class="sm" onclick="jobAct('${j.id}','stop')">Stop</button>` : (j.start_at && j.start_at > S.now ? `<button class="sm" title="Arm it: the run begins at its start time" onclick="jobAct('${j.id}','start')">Start at ${when(j.start_at)}</button>` : `<button class="sm" onclick="jobAct('${j.id}','start')">Start</button>`)}
       <button class="sm" onclick="editJob('${j.id}')">Edit</button></div></td></tr>`; }).join("")
     || '<tr><td colspan="6" class="mut">No jobs yet. A job logs an instrument, or runs a script or pymeasure procedure, on its own: on a schedule, and again after a reboot.</td></tr>';
   $("#jfoot").innerHTML = JINFO.python ? `Scripts run with ${esc(JINFO.python)}${JINFO.pymeasure ? ` · pymeasure ${esc(JINFO.pymeasure)}` : ""}` : `<span class="err">No python with pymeasure found: only query loggers can run. Re-run install.sh.</span>`;
@@ -362,6 +391,7 @@ async function jobAct(id, a) {
 
 /* job editor */
 async function editJob(id) {
+  if (!discardOk()) return;
   const j = JOBS.find(x => x.id === id) || {kind:"logger", name:"", resource:(allInst()[0] || {}).key || "", setup:"", query:"", interval_s:1, timeout_s:5,
     script:(SCRIPTS[0] || {}).ref || "", params:{}, start_at:0, stop_at:0, repeat_s:0, stop_after_s:0, on_boot:"resume", on_error:"retry", retry_delay_s:30, max_retries:10, notes:""};
   const el = $("#jedit"); el.classList.remove("hide");
@@ -396,7 +426,8 @@ async function editJob(id) {
    <div class="mut" style="margin-top:6px">Empty start: when you press Start. A job with a start time waits for it once armed. Changes apply from the next run.</div>
    <label class="f" style="margin-top:10px">Notes<textarea id="j-notes" rows="2">${esc(j.notes || "")}</textarea></label>
    <div class="bar" style="margin-top:10px"><button class="pri" onclick="saveJob('${id || ""}', true)">Save and start</button><button onclick="saveJob('${id || ""}', false)">Save</button>
-   ${id ? `<button class="danger" onclick="jobAct('${id}','delete')">Delete</button>` : ""}<button onclick="$('#jedit').classList.add('hide')">Close</button></div>`;
+   ${id ? `<button class="danger" onclick="jobAct('${id}','delete')">Delete</button>` : ""}<button onclick="closeEditor('jedit')">Close</button></div>`;
+  watchDirty(el);
   $("#j-boot").value = j.on_boot; $("#j-err").value = j.on_error;
   el.dataset.params = JSON.stringify(j.params || {});
   jobKind();
@@ -459,10 +490,10 @@ async function loadRuns() {
   try { JRUNS = (await api(`/api/jobs/${JSEL}/runs`)).runs; } catch (e) { JRUNS = []; }
   const j = JOBS.find(x => x.id === JSEL);
   if (!JRUN || !JRUNS.find(r => r.id === JRUN)) JRUN = (j && j.run && JRUNS.find(r => r.id === j.run)) ? j.run : (JRUNS[0] || {}).id || null;
-  $("#jres").innerHTML = `<div class="bar" style="justify-content:space-between"><h2 style="margin:0">${esc(j ? j.name : "")}: results</h2>
-    <div class="bar"><select id="jrun" onchange="JRUN=this.value;JDATA=null;showRun()">${JRUNS.map(r => `<option value="${esc(r.id)}">${esc(r.started ? new Date(r.started*1000).toLocaleString([], {hour12:false}) : r.id)} · ${esc(r.status)} · ${kb(r.data_bytes)}</option>`).join("")}</select>
-    <select id="jx" onchange="JX=this.value;drawRun()"></select><select id="jy" onchange="JY=this.value;drawRun()"></select>
-    <select id="jwin" onchange="JWIN=+this.value;drawRun()"><option value="0">all</option><option value="600">10 min</option><option value="3600">1 hour</option><option value="21600">6 hours</option><option value="86400">1 day</option></select></div></div>
+  $("#jres").innerHTML = `<div class="bar" style="justify-content:space-between;align-items:flex-end"><h2 style="margin:0">${esc(j ? j.name : "")}: results</h2>
+    <div class="bar" style="align-items:flex-end"><label class="f">Run<select id="jrun" onchange="JRUN=this.value;JDATA=null;showRun()">${JRUNS.map(r => `<option value="${esc(r.id)}">${esc(r.started ? new Date(r.started*1000).toLocaleString([], {hour12:false}) : r.id)} · ${esc(r.status)} · ${kb(r.data_bytes)}</option>`).join("")}</select></label>
+    <label class="f">X axis<select id="jx" onchange="JX=this.value;drawRun()"></select></label><label class="f">Y axis<select id="jy" onchange="JY=this.value;drawRun()"></select></label>
+    <label class="f">Show<select id="jwin" onchange="JWIN=+this.value;drawRun()"><option value="0">whole run</option><option value="600">last 10 min</option><option value="3600">last hour</option><option value="21600">last 6 hours</option><option value="86400">last day</option></select></label></div></div>
     <div id="jrunbody">${JRUNS.length ? "" : '<div class="mut" style="margin-top:8px">No runs yet.</div>'}</div>`;
   if (JRUN) { $("#jrun").value = JRUN; $("#jwin").value = String(JWIN); await showRun(); }
 }
@@ -622,6 +653,7 @@ class MyMeasurement(Procedure):
             self.dev.close()
 `;
 async function editScript(ref, copy) {
+  if (!discardOk()) return;
   const el = $("#sedit");
   let src = NEW_SCRIPT, name = "my_measurement.py", ro = false;
   if (ref) {
@@ -633,7 +665,8 @@ async function editScript(ref, copy) {
   el.innerHTML = `<h2>${ro ? "Built-in script" : ref && !copy ? "Edit script" : "New script"}</h2>
     <label class="f" style="max-width:320px">File name<input id="s-name" class="mono" value="${esc(name)}"${ro || (ref && !copy) ? " disabled" : ""}></label>
     <textarea id="s-src" class="mono" spellcheck="false" style="width:100%;min-height:420px;margin-top:8px;tab-size:4"${ro ? " readonly" : ""}>${esc(src)}</textarea>
-    <div class="bar" style="margin-top:8px">${ro ? "" : `<button class="pri" onclick="saveScript()">Save</button>`}<button onclick="$('#sedit').classList.add('hide')">Close</button></div>`;
+    <div class="bar" style="margin-top:8px">${ro ? "" : `<button class="pri" onclick="saveScript()">Save</button>`}<button onclick="closeEditor('sedit')">Close</button></div>`;
+  watchDirty(el);
   $("#s-src").addEventListener("keydown", e => { if (e.key === "Tab") { e.preventDefault(); const t = e.target, s = t.selectionStart; t.setRangeText("    ", s, t.selectionEnd, "end"); } });
   el.scrollIntoView({behavior:"smooth", block:"nearest"});
 }
@@ -854,7 +887,11 @@ async function route() {
   if (S && S.login_required) { $("#page").innerHTML = loginCard(); return; }
   await PAGES_RENDER[p].render(rest.join("/"));
 }
-window.addEventListener("hashchange", route);
+let LASTHASH = location.hash;
+window.addEventListener("hashchange", () => {
+  if (unsaved() && !confirm("Leave this page? Your unsaved changes will be lost.")) { history.replaceState(null, "", LASTHASH || "#"); return; }
+  LASTHASH = location.hash; route();
+});
 const LIVE_PAGES = {dashboard:1, instruments:1, clients:1, system:1};
 setInterval(async () => {
   if (document.hidden) return;
