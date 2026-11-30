@@ -31,6 +31,7 @@ import socketserver
 import collections
 import copy
 import socket
+import ipaddress
 import time
 from contextlib import contextmanager
 
@@ -294,6 +295,7 @@ class Vxi11CoreHandler(Vxi11Handler):
 
     def setup(self):
         self.links = {}                        # link id -> device, shared by the workers
+        self._intr_box = [None]                # the interrupt channel, shared by the workers
         self._send_lock = threading.Lock()
         self._qcond = threading.Condition()
         self._queues = {}                      # route key -> deque of pending calls
@@ -386,19 +388,34 @@ class Vxi11CoreHandler(Vxi11Handler):
                             self.client_address, link_id, device.device_name)
                 try:
                     device.device_enable_srq(False, None)
-                    device.destroy_intr_chan()
                 except Exception:
                     pass
                 device.lock.release(link_id)
                 _device_close(device)
                 self.server.link_delete(link_id)
             self.links.clear()
+            self._close_intr()
         finally:
             return super().finish()
 
-    def _last_device(self):
-        # create/destroy_intr_chan carry no link id: use the newest link
-        return next(reversed(self.links.values()), None)
+    # The interrupt channel belongs to the client connection, not to one link:
+    # create_intr_chan carries no link id, and every link of this connection that
+    # enables SRQ signals through it (device.srq_conn = this handler).
+    @property
+    def intr(self):
+        return self._intr_box[0]
+
+    @intr.setter
+    def intr(self, client):
+        self._intr_box[0] = client
+
+    def _close_intr(self):
+        intr, self.intr = self.intr, None
+        if intr is not None:
+            try:
+                intr.close()
+            except OSError:
+                pass
 
     def handle_10(self):
         '''The create_link RPC creates a new link. 
@@ -452,8 +469,8 @@ class Vxi11CoreHandler(Vxi11Handler):
         else:
             logger.debug('DESTROY_LINK %s to %s', link_id, self.device.device_name)
             # first disable interrupt handling of the device if it was on
+            # (the connection's interrupt channel stays for its other links)
             self.device.device_enable_srq(False,None)
-            self.device.destroy_intr_chan()
 
             self.device.lock.release(link_id)
             _device_close(self.device)
@@ -644,11 +661,7 @@ class Vxi11CoreHandler(Vxi11Handler):
         logger.debug('DEVICE_CREATE_INTR_CHAN %s', params)
         host_addr, host_port, prog_num, prog_vers, prog_family = params
 
-        device = self._last_device()
-        if device is None:
-            error = vxi11.ERR_CHANNEL_NOT_ESTABLISHED
-        else:
-            error = device.create_intr_chan(host_addr, host_port, prog_num, prog_vers, prog_family)
+        error = self._create_intr(host_addr, host_port, prog_num, prog_vers, prog_family)
 
         self.turn_around()
         self.packer.pack_device_error(error)
@@ -660,13 +673,40 @@ class Vxi11CoreHandler(Vxi11Handler):
         # no params (void) for this function according to vxi11-spec B.6.13 V1.0 !
         logger.debug('DEVICE_DESTROY_INTR_CHAN')
 
-        device = self._last_device()
-        error = vxi11.ERR_CHANNEL_NOT_ESTABLISHED if device is None else device.destroy_intr_chan()
+        error = vxi11.ERR_CHANNEL_NOT_ESTABLISHED if self.intr is None else vxi11.ERR_NO_ERROR
+        self._close_intr()
 
         self.turn_around()
         self.packer.pack_device_error(error)
         return
         
+    def _create_intr(self, host_addr, host_port, prog_num, prog_vers, prog_family):
+        if prog_num != vxi11.DEVICE_INTR_PROG or prog_vers != vxi11.DEVICE_INTR_VERS \
+                or prog_family != vxi11.DEVICE_TCP:
+            return vxi11.ERR_OPERATION_NOT_SUPPORTED
+        # connect back only to the client itself: host_addr is what the client
+        # says its address is, which is wrong behind NAT and must not let a client
+        # make the gateway connect to some other host
+        peer = self.client_address[0]
+        if peer.startswith("::ffff:"):
+            peer = peer[7:]
+        try:
+            said = str(ipaddress.ip_address(host_addr))
+        except ValueError:
+            said = "?"
+        if said != peer:
+            logger.info("create_intr_chan from %s names %s; connecting to %s", peer, said, peer)
+        if self.intr is not None:
+            if (self.intr.host, self.intr.port) == (peer, host_port):
+                return vxi11.ERR_NO_ERROR       # asked again for the same channel
+            self._close_intr()
+        try:
+            self.intr = vxi11.TCPIntrClient(peer, host_port)
+        except OSError as e:
+            logger.warning("can't open the interrupt channel to %s:%s: %s", peer, host_port, e)
+            return vxi11.ERR_CHANNEL_NOT_ESTABLISHED
+        return vxi11.ERR_NO_ERROR
+
     def handle_20(self):
         "The device_enable_srq RPC is used to enable or disable the sending of device_intr_srq RPCs by thenetwork instrument server"
         
@@ -677,6 +717,7 @@ class Vxi11CoreHandler(Vxi11Handler):
         if not self._select(link_id):
             error = vxi11.ERR_INVALID_LINK_IDENTIFIER
         else:
+            self.device.srq_conn = self         # its SRQs go through this connection's channel
             error = self.device.device_enable_srq(enable,handle)
 
         self.turn_around()

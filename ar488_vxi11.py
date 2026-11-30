@@ -502,6 +502,10 @@ class AR488Adapter:
                 raise AdapterError(f"bad spoll reply {r!r}")
         return self._run(f)
 
+    def srq_line(self):
+        """True while some instrument on this bus asserts SRQ."""
+        return self._run(lambda: self._query("++srq", 0.5)) == "1"
+
     def find_listeners(self):
         """Addresses that acknowledge as listeners on the bus (GPIB-level check,
         works for instruments that answer no queries). Needs AR488 >= 0.53."""
@@ -885,6 +889,7 @@ VXI_ERRORS = {V.ERR_IO_TIMEOUT: "timeout", V.ERR_IO_ERROR: "I/O error",
 
 # ---- FIFO turns: each answer goes to the client that asked -----------------
 FIFO_HOLD_S = 1.0          # [server] fifo_hold_s; 0 turns the FIFO off
+SRQ_POLL_S = 0.1           # [server] srq_poll_ms: SRQ line check while a client waits for SRQ
 
 
 class InstrumentTurn:
@@ -982,6 +987,110 @@ def instrument_turn(name):
         return TURNS[name]
 
 
+# ---- service requests (SRQ) ----------------------------------------------------
+# The AR488 can't interrupt the Pi, so while any client has SRQ enabled for an
+# instrument on a bus, a watcher checks that bus's SRQ line (++srq). When it is
+# asserted, the watcher serial-polls the instruments with SRQ enabled first, then
+# the other known ones, until the line is released. The status byte of each
+# instrument that requested service is kept (the poll cleared RQS on the
+# instrument) and handed to the next serial poll of that instrument, as NI's
+# autopoll does; its SRQ-enabled links get a device_intr_srq on their client's
+# interrupt channel.
+SRQ_KEEP_S = 600           # a kept status byte nobody reads is dropped after this
+PENDING_STB = {}           # "gpib1,5" -> (status byte, time) from the watcher's poll
+SRQ_LOCK = threading.Lock()
+SRQ_WATCHERS = {}          # bus -> SrqWatcher
+
+
+class SrqWatcher(threading.Thread):
+    def __init__(self, adapter):
+        super().__init__(daemon=True, name=f"srq-{adapter.name}")
+        self.a = adapter
+        self.links = set()                 # GpibDevice links with SRQ enabled
+        self.cv = threading.Condition()
+        self.dead = {}                     # addr -> time until which it isn't polled
+        self.warned = 0.0
+
+    def add(self, dev):
+        with self.cv:
+            self.links.add(dev)
+            self.cv.notify()
+
+    def remove(self, dev):
+        with self.cv:
+            self.links.discard(dev)
+
+    def waiting(self, key):
+        with self.cv:
+            return sum(1 for d in self.links if d.device_name == key)
+
+    def run(self):
+        while True:
+            with self.cv:
+                while not self.links:
+                    self.cv.wait()
+            try:
+                if self.a.srq_line():
+                    self.service()
+                else:
+                    time.sleep(SRQ_POLL_S)
+            except Exception as e:         # adapter unplugged, serial error: try later
+                log.warning("%s: SRQ watch: %s", self.a.name, e)
+                time.sleep(5)
+
+    def service(self):
+        with self.cv:
+            links = list(self.links)
+        mine = sorted({d.addr for d in links})
+        with TRACE_LOCK:
+            known = {int(k.split(",")[1]) for k in STATS if k.startswith(self.a.name + ",")}
+        now = time.monotonic()
+        for addr in mine + sorted(known - set(mine)):
+            if self.dead.get(addr, 0) > now:
+                continue
+            key = f"{self.a.name},{addr}"
+            t0 = time.monotonic()
+            try:
+                stb = self.a.spoll(addr)
+            except (ReadTimeout, AdapterError) as e:
+                log.info("%s: no answer to the serial poll for SRQ (%s); skipped for 10 min", key, e or "timeout")
+                self.dead[addr] = now + 600
+                continue
+            if not stb & 0x40:
+                continue
+            with SRQ_LOCK:
+                PENDING_STB[key] = (stb, time.time())
+            note(key, "gateway", "srq", got=str(stb).encode(), t0=t0)
+            targets = [d for d in links if d.addr == addr]
+            for d in targets:
+                d.deliver_srq()
+            if not targets:
+                log.info("%s: service request (status byte %d) with no client waiting for it; "
+                         "kept for its next serial poll", key, stb)
+            if not self.a.srq_line():
+                return
+        if time.monotonic() - self.warned > 600:
+            self.warned = time.monotonic()
+            log.warning("%s: SRQ is asserted but no known instrument requests service; "
+                        "checking every 5 s", self.a.name)
+        time.sleep(5)
+
+
+def srq_watcher(adapter):
+    with SRQ_LOCK:
+        w = SRQ_WATCHERS.get(adapter.name)
+        if w is None:
+            w = SRQ_WATCHERS[adapter.name] = SrqWatcher(adapter)
+            w.start()
+        return w
+
+
+def srq_waiting(key):
+    """Links with SRQ enabled for this instrument (web page)."""
+    w = SRQ_WATCHERS.get(key.split(",")[0])
+    return w.waiting(key) if w else 0
+
+
 class GpibDevice(Vxi11.InstrumentDevice):
     """VXI-11 link to one primary address on one AR488 bus.
     One instance per link; all links to the same address share one InstrumentTurn."""
@@ -996,6 +1105,8 @@ class GpibDevice(Vxi11.InstrumentDevice):
 
     def device_close(self):
         self.turn.drop(self)
+        if self.srq_enabled:
+            self.device_enable_srq(False, None)
         if getattr(self, "_owns", False):
             with OWNERS_LOCK:
                 o = OWNERS.get(self.device_name)
@@ -1150,6 +1261,12 @@ class GpibDevice(Vxi11.InstrumentDevice):
         if busy:
             self._note("stb", t0, r=busy)
             return busy, 0
+        with SRQ_LOCK:
+            kept = PENDING_STB.pop(self.device_name, None)
+        if kept and time.time() - kept[1] < SRQ_KEEP_S:
+            # the SRQ watcher's poll already took this status byte from the instrument
+            self._note("stb", t0, got=f"{kept[0]} (from the SRQ poll)".encode())
+            return V.ERR_NO_ERROR, kept[0]
         try:
             stb = self._b_stb()
             self._note("stb", t0, got=str(stb).encode())
@@ -1167,6 +1284,8 @@ class GpibDevice(Vxi11.InstrumentDevice):
             return busy
         self.pending = b""
         self.write_ended = True
+        with SRQ_LOCK:
+            PENDING_STB.pop(self.device_name, None)
         with self._turn(io_timeout) as ok:
             if not ok:
                 return V.ERR_IO_TIMEOUT
@@ -1204,7 +1323,27 @@ class GpibDevice(Vxi11.InstrumentDevice):
         return V.ERR_NO_ERROR       # AR488 holds REN asserted; addressing = remote
 
     def device_enable_srq(self, enable, handle):
-        return V.ERR_OPERATION_NOT_SUPPORTED
+        was = self.srq_enabled
+        self.srq_enabled, self.srq_handle = bool(enable), (handle if enable else None)
+        w = srq_watcher(self.adapter)
+        (w.add if enable else w.remove)(self)
+        if bool(enable) != was:
+            log.info("%s: SRQ %s by %s", self.device_name, "enabled" if enable else "disabled", self.client)
+        return V.ERR_NO_ERROR
+
+    def deliver_srq(self):
+        """Tell this link's client that its instrument requested service."""
+        intr = getattr(getattr(self, "srq_conn", None), "intr", None)
+        if not self.srq_enabled:
+            return
+        if intr is None:
+            log.info("%s: SRQ for %s, which has no interrupt channel", self.device_name, self.client)
+            return
+        try:
+            intr.signal_intr_srq(self.srq_handle)
+            log.debug("%s: SRQ signalled to %s", self.device_name, self.client)
+        except OSError as e:
+            log.warning("%s: can't signal SRQ to %s: %s", self.device_name, self.client, e)
 
 
 class SerialDevice(GpibDevice):
@@ -1235,12 +1374,18 @@ class SerialDevice(GpibDevice):
             return V.ERR_NO_ERROR if r is None else r
         return V.ERR_NO_ERROR
 
+    def device_enable_srq(self, enable, handle):
+        return V.ERR_OPERATION_NOT_SUPPORTED    # RS-232 has no SRQ line
+
 
 class GatewayInfoDevice(Vxi11.InstrumentDevice):
     """inst0: identifies the gateway and lists its buses."""
 
     def device_init(self):
         self.result = b""
+
+    def device_enable_srq(self, enable, handle):
+        return V.ERR_OPERATION_NOT_SUPPORTED
 
     def device_write(self, opaque_data, flags, io_timeout):
         cmd = opaque_data.decode("ascii", "replace").strip().upper()
@@ -1494,6 +1639,8 @@ def main():
         logging.getLogger().setLevel(server_cfg.get("log_level", "INFO").upper())
     global FIFO_HOLD_S
     FIFO_HOLD_S = float(server_cfg.get("fifo_hold_s", FIFO_HOLD_S))
+    global SRQ_POLL_S
+    SRQ_POLL_S = max(0.02, float(server_cfg.get("srq_poll_ms", SRQ_POLL_S * 1000)) / 1000)
     for lib in ("vxi11_server", "vxi11_server.rpc", "vxi11_server.instrument_server",
                 "vxi11_server.instrument_device", "vxi11_server.vxi11"):
         logging.getLogger(lib).setLevel(logging.DEBUG if args.verbose else logging.WARNING)

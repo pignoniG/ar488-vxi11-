@@ -461,6 +461,7 @@ def inst_info(key, holders, aliases_by_key):
         "last_error": st["last_error"] if st else "",
         "bytes_in": st["bytes_in"] if st else 0, "bytes_out": st["bytes_out"] if st else 0,
         "turn_owner": owner, "waiting": waiting or 0, "locked_by": holders.get(key),
+        "srq": GW.srq_waiting(key) if hasattr(GW, "srq_waiting") else 0,
     }
 
 
@@ -521,7 +522,8 @@ def clients():
         links = []
         for lid, dev in list(c.links.items()):
             links.append({"link": lid, "device": dev.device_name,
-                          "locked": getattr(dev.lock, "lock_id", 0) == lid})
+                          "locked": getattr(dev.lock, "lock_id", 0) == lid,
+                          "srq": bool(getattr(dev, "srq_enabled", False))})
         ip = c.client_address[0]
         if ip.startswith("127.") and not hasattr(c, "gw_label"):
             c.gw_label = jobs.label_for_port(c.client_address[1])

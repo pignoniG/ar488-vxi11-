@@ -210,7 +210,7 @@ async function refresh() {
 function busCard(b) {
   const st = b.state === "ready" ? (b.serial_errors ? "warn" : "ok") : "bad";
   const rows = b.instruments.map(i => `<div class="row"><span><b style="font-weight:500">${i.addr}</b> ${esc(instName(i))}</span>
-     <span class="bar" style="gap:4px">${i.no_eoi ? '<span class="pill warn">no EOI</span>' : ""}${i.locked_by ? `<span class="pill acc">locked ${esc(i.locked_by)}</span>` : ""}${i.waiting ? `<span class="pill acc">queue ${i.waiting}</span>` : ""}${i.listening === false ? '<span class="pill">not seen</span>' : ""}
+     <span class="bar" style="gap:4px">${i.no_eoi ? '<span class="pill warn">no EOI</span>' : ""}${i.locked_by ? `<span class="pill acc">locked ${esc(i.locked_by)}</span>` : ""}${i.waiting ? `<span class="pill acc">queue ${i.waiting}</span>` : ""}${i.srq ? `<span class="pill acc" title="${i.srq} client link(s) wait for service requests">SRQ</span>` : ""}${i.listening === false ? '<span class="pill">not seen</span>' : ""}
      <span class="mut">${i.rate ? i.rate + " op/s" : (i.last ? ago(i.last) : "idle")}</span></span></div>`).join("") || `<div class="mut" style="padding:6px 0">No instruments known yet. Use Scan buses.</div>`;
   return `<div class="card"><div class="bar" style="justify-content:space-between"><h2 style="margin:0">${esc(b.name)}</h2><span class="pill ${st}">${esc(b.state)}${b.busy ? " · busy" : ""}</span></div>
    <div class="mut" style="margin:2px 0 8px">${esc(short(b.port)) || "no port"} · ${esc(ver(b.version))} · ${b.baud || "?"} baud${b.eot_esc ? " · escaped EOT" : ""}</div>${rows}
@@ -757,7 +757,7 @@ PAGES_RENDER.clients = {
   render() { $("#page").innerHTML = needLogin() + `<div class="card tw"><table><thead><tr><th>Client</th><th>Instruments</th><th>Connected</th><th>Last activity</th><th>Calls</th><th></th></tr></thead><tbody id="cltab"></tbody></table></div>
     <div class="mut" style="margin-top:8px">Disconnecting a client releases its locks and its place in the instrument queues. Its program sees a connection error.</div>`; this.live(); },
   live() { if (!S) return; $("#cltab").innerHTML = S.clients.map(c => `<tr><td>${esc(c.ip)}${c.port ? `<span class="mut">:${c.port}</span>` : ""}</td>
-    <td>${c.links.map(l => `<span class="mono">${esc(l.device)}</span>${l.locked ? ' <span class="pill acc">locked</span>' : ""}`).join("<br>") || '<span class="mut">none</span>'}</td>
+    <td>${c.links.map(l => `<span class="mono">${esc(l.device)}</span>${l.locked ? ' <span class="pill acc">locked</span>' : ""}${l.srq ? ' <span class="pill acc">SRQ</span>' : ""}`).join("<br>") || '<span class="mut">none</span>'}</td>
     <td>${ago(c.connected_at)}</td><td>${ago(c.last_activity)}</td><td>${c.calls}</td><td style="text-align:right">${c.internal ? '<span class="mut">built-in</span>' : `<button class="sm danger" onclick="discon(${c.id},'${esc(c.ip)}')">Disconnect</button>`}</td></tr>`).join("")
     || '<tr><td colspan="6" class="mut">No clients connected</td></tr>'; }
 };

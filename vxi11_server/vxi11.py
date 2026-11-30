@@ -27,6 +27,7 @@ THE SOFTWARE.
 from . import rpc
 #from . import rpc
 import random
+import socket
 import re
 import struct
 import time
@@ -512,10 +513,16 @@ class AbortClient(rpc.TCPClient):
                 self.unpacker.unpack_device_error)
 
 class TCPIntrClient(rpc.TCPClient):
+    CONNECT_TIMEOUT_S = 5       # a firewalled client must not hang the core channel
+
     def __init__(self, host, port ):
         self.packer = Packer()
         self.unpacker = Unpacker('')
+        self.send_lock = threading.Lock()   # SRQs for several buses may arrive at once
         rpc.TCPClient.__init__(self, host, DEVICE_INTR_PROG, DEVICE_INTR_VERS, port)
+
+    def connect(self):
+        self.sock = socket.create_connection((self.host, self.port), timeout=self.CONNECT_TIMEOUT_S)
 
     def do_call(self):
         call = self.packer.get_buf()
@@ -525,8 +532,9 @@ class TCPIntrClient(rpc.TCPClient):
         # so overwrite the original method of RawTCPClient
         
     def signal_intr_srq(self, handle):
-        self.make_call(DEVICE_INTR_SRQ, handle,
-                self.packer.pack_device_intr_srq_parms, None )
+        with self.send_lock:
+            self.make_call(DEVICE_INTR_SRQ, handle,
+                    self.packer.pack_device_intr_srq_parms, None )
     
 class IntrHandler(rpc.RPCRequestHandler):
     def addpackers(self):

@@ -104,9 +104,12 @@ class InstrumentDevice(object):
         return error, stb
 
     def signal_srq(self):
-        if self.srq_enabled and self.intr_client is not None:
+        # the interrupt channel is the client connection's (set by device_enable_srq)
+        conn = getattr(self, "srq_conn", None)
+        intr = getattr(conn, "intr", None) or self.intr_client
+        if self.srq_enabled and intr is not None:
             self.srq_active=True
-            self.intr_client.signal_intr_srq(self.srq_handle)
+            intr.signal_intr_srq(self.srq_handle)
         else:
             raise vxi11.Vxi11Exception(vxi11.ERR_CHANNEL_NOT_ESTABLISHED,
                                        "channel not enabled to signal SRQ")

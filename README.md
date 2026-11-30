@@ -27,6 +27,8 @@ TCPIP::<pi-ip>::k2000::INSTR         # any instrument by an alias set on the web
 | `test_client.py` | PyVISA client for testing / scanning a bus over the network |
 | `tests/hw_tests.py` | tests against the bench instruments (parallel use, FIFO, locks, binary, speed) |
 | `tests/jobs_selftest.py` | jobs and their web API without hardware: runs, resume after restart, schedules, retries |
+| `tests/security_selftest.py` | login lockout, Host/Origin checks, login-only pages, address allowlist |
+| `tests/srq_selftest.py` | SRQ events with a simulated bus: interrupt channel, autopoll status byte, several links |
 | `docs/firmware.md` | AR488 firmware: the patches, build, flash, restore, adapter details |
 
 ## Install / update
@@ -486,6 +488,28 @@ replies end at normal speed. `no_eoi` can stay set either way.
   (pyvisa-py, python-vxi11) or puts several instruments on one connection (VISA
   libraries may do this). Instruments on the *same* adapter take turns, one
   GPIB transfer at a time. VXI-11 `lock()`/`unlock()` work per instrument.
+* **Service requests (SRQ).** A client that enables SRQ events on an
+  instrument (`device_enable_srq` over its interrupt channel: NI-VISA and
+  Keysight VISA `viEnableEvent(VI_EVENT_SERVICE_REQ)`, PyVISA's
+  `wait_for_srq()` with those libraries, LabVIEW *Wait for RQS*) is told when
+  the instrument requests service. The AR488 can't interrupt the Pi, so while
+  any client waits for SRQ on a bus, the gateway checks that bus's SRQ line
+  (`++srq`) every `srq_poll_ms`. When it is asserted, the gateway serial-polls
+  the instruments clients wait on first, then the other known ones on the bus,
+  until the line is released, and signals the clients of each instrument whose
+  status byte has RQS (bit 6). Serial polling clears RQS on the instrument, so
+  the gateway keeps that status byte and hands it to the next serial poll
+  (`read_stb`) of the instrument, as NI's autopoll does; a device clear drops it.
+  An SRQ from an instrument nobody waits for is kept the same way and logged.
+  pyvisa-py doesn't implement VXI-11 SRQ events: with it, poll `read_stb()`.
+  Example (NI-VISA or Keysight VISA), a 488.2 instrument signalling "message
+  available":
+  ```python
+  dev.write("*CLS; *SRE 16")       # SRQ when a reply is ready (MAV)
+  dev.write("*IDN?")
+  dev.wait_for_srq(timeout=5000)
+  print(dev.read_stb(), dev.read())
+  ```
 * **FIFO per instrument.** When several clients use the same instrument, a
   client that writes gets the instrument's turn and keeps it until it has read
   its whole answer (or its read times out). The others wait in the order they
@@ -535,8 +559,10 @@ replies end at normal speed. `no_eoi` can stay set either way.
 * Instruments that send no EOI (`no_eoi`, or detected automatically: the first
   read then takes ~3 s) have their replies ended by 200 ms of silence. A binary
   reply that pauses longer than that mid-transfer would be cut short.
-* No SRQ/service-request events (`enable_srq` returns "not supported"). Poll
-  the STB instead.
+* SRQ is noticed by checking the bus's SRQ line every `srq_poll_ms` (100 ms),
+  so an event arrives up to that much later than on a real GPIB card, and the
+  check costs one short adapter exchange per interval while a client waits for
+  SRQ on that bus. RS-232 instruments and `inst0` have no SRQ.
 * Reads end on EOI, or on silence for `no_eoi` instruments. The VISA
   termchar-on-read setting is ignored.
 * Firmware read timeout is capped at 3 s per wait (0.51.15's limit; 0.53 allows more). The gateway re-issues `++read`
@@ -569,6 +595,11 @@ replies end at normal speed. `no_eoi` can stay set either way.
    client address.
 8. `ACCESS_CHECK`: an optional address check on every new TCP connection
    (core and abort channel), used for `[security] allow`.
+9. The interrupt channel (`create_intr_chan`) belongs to the client connection,
+   shared by all its links, instead of the newest link: destroying one link no
+   longer cuts the others' SRQs. It connects back only to the client's own
+   address (not the one in the request, wrong behind NAT and a way to make the
+   gateway connect elsewhere), with a 5 s connect timeout, and is thread-safe.
 
 ## Client examples
 
