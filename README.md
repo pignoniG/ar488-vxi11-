@@ -641,6 +641,33 @@ list the gateway again under other names. Open an instrument by its alias
 (`*DEVICE_LIST?`) and the web page the instruments. There is no LXI
 identification page (`/lxi/identification`): LXI tools look for it on port 80.
 
+**Remote access.** Never forward the gateway's ports (111, the VXI-11 ports,
+the web port) to the internet: VXI-11 has no password and no encryption. Use a
+VPN, which puts the remote computer on the LAN virtually. On this Pi that is
+Tailscale (free Personal plan for non-commercial use), installed from
+Tailscale's signed apt repository:
+
+```
+# Pi (done once)
+curl -fsSL https://pkgs.tailscale.com/stable/debian/bookworm.noarmor.gpg | sudo tee /usr/share/keyrings/tailscale-archive-keyring.gpg >/dev/null
+curl -fsSL https://pkgs.tailscale.com/stable/debian/bookworm.tailscale-keyring.list | sudo tee /etc/apt/sources.list.d/tailscale.list
+sudo apt-get update && sudo apt-get install -y tailscale
+sudo tailscale up --hostname=gpibpi      # prints a sign-in link
+```
+
+Then, in the Tailscale admin console, turn off key expiry for the Pi (or it
+drops off after about 180 days), and install Tailscale on the computers you
+work from, signed in to the same account. From those, everything works as on
+the LAN, by the Pi's Tailscale address (`tailscale ip -4` on the Pi) or name:
+`TCPIP::gpibpi::k2000::INSTR`, the web page at `http://gpibpi:8080/`, SRQ
+(the interrupt channel connects back to the computer's Tailscale address; its
+firewall must allow that). The full MagicDNS name (`gpibpi.<tailnet>.ts.net`)
+must be listed in `[web] allowed_hosts` for the web page. With an address
+allowlist, add Tailscale's range:
+`[security] allow = ["192.168.1.0/24", "100.64.0.0/10"]`. Each VISA call is a
+round trip across the internet (tens of ms), so run tight measurement loops as
+jobs on the Pi and watch them remotely.
+
 Firewall note: VXI-11 uses portmapper TCP/UDP 111 plus two dynamic TCP ports.
 No firewall is active on this Pi.
 
