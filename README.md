@@ -206,6 +206,16 @@ A job is a measurement the gateway runs on its own, so no PC has to stay on.
 minutes/hours/days; stop each run when the script ends or after a time limit;
 stop for good at a time.
 
+**Pause.** To work on an instrument for a while without splitting the data
+into separate runs, press **Pause**: the job stops talking to its instruments,
+frees them and puts them back in local, so the front panel and other clients
+can use them, but its run stays open. **Resume** continues the same run, and
+`data.csv` is appended to. The pause shows as a gap in the plot and as two
+notes in the run ("paused", "resumed"), and doesn't count towards the run's
+time limit. A paused job stays paused across reboots. You can edit a paused
+job (a new setup string, say): Resume uses the edited settings. A script job
+is restarted on Resume as after a reboot (`gwjob.resumed` is true).
+
 **Reboots and errors.** A job that was running when the gateway stopped
 (reboot, power cut, `systemctl restart`) **continues the same run** when the
 gateway is back: a logger or procedure appends to the same `data.csv`, and the
@@ -399,6 +409,8 @@ job = gw.post(f"{api}/jobs/save", json={
 | `POST /api/jobs/save` | create a job, or change one by giving its `id`; returns `{"id"}`. Fields below; `"start": true` also starts it |
 | `POST /api/jobs/<job>/start` | start it, or arm it if it has a start time |
 | `POST /api/jobs/<job>/stop` | stop the run and disarm the schedule |
+| `POST /api/jobs/<job>/pause` | free the instruments but keep the run open |
+| `POST /api/jobs/<job>/resume` | continue the paused run |
 | `POST /api/jobs/<job>/delete` | delete the job and all its runs |
 | `POST /api/jobs/<job>/runs/<run>/delete` | delete one run |
 | `GET /api/scripts` | `{"scripts": [...], "python"}`: built-in scripts and yours, by reference (`builtin/dmm_logger.py`, `user/my.py`) |

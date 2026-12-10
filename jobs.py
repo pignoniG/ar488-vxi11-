@@ -19,6 +19,12 @@ restart) continues its run when the gateway is back (on_boot = "resume"),
 starts a new run ("new") or stays stopped ("stop"). A script that fails is
 restarted after retry_delay_s, up to max_retries times in a row (on_error =
 "retry"); its run continues, data.csv is appended to.
+
+Pause: the job stops talking to its instruments (they are freed and put back
+in local, so the front panel works) but its run stays open; resume continues
+the same run, data.csv is appended to. The pause shows as two notes in the run
+and does not count towards the time limit. A paused job stays paused across
+reboots.
 """
 import csv
 import json
@@ -492,7 +498,7 @@ def save_job(body):
         raise ValueError("repeat interval must be at least 1 s")
     with LOCK:
         # runtime fields survive an edit
-        for k in ("active", "run", "next_start", "anchor", "created"):
+        for k in ("active", "run", "next_start", "anchor", "created", "paused"):
             if old and k in old:
                 c[k] = old[k]
         c.setdefault("created", now())
@@ -501,7 +507,7 @@ def save_job(body):
             cfgs()[cfgs().index(old)] = c
         else:
             cfgs().append(c)
-        if c["active"] and not running(jid):
+        if c["active"] and not running(jid) and not c.get("paused"):
             c["next_start"] = _first_start(c)
         save()
     return jid
@@ -527,6 +533,8 @@ def running(jid):
 
 
 def activate(jid):
+    if cfg_of(jid).get("paused"):
+        return resume(jid)
     with LOCK:
         c = cfg_of(jid)
         if c.get("stop_at") and c["stop_at"] <= now():
@@ -544,6 +552,7 @@ def deactivate(jid, reason="stopped by user"):
         c = cfg_of(jid)
         c["active"] = False
         c["next_start"] = None
+        was_paused = c.pop("paused", None)
         rt = RT.get(jid)
         if rt:
             rt.retry_at = None
@@ -552,8 +561,60 @@ def deactivate(jid, reason="stopped by user"):
             _stop_run(jid, rt, reason)
         elif c.get("run"):
             r = run_info(jid, c["run"])
-            if r.get("status") in ("running", "retrying"):
+            if r.get("status") in ("running", "retrying", "paused"):
+                if was_paused:
+                    _pause_ended(jid, c["run"], "stopped")
                 update_run(jid, c["run"], status="stopped", ended=now(), reason=reason)
+
+
+def pause(jid, who=""):
+    """Stop talking to the instruments but keep the run open (resume continues it)."""
+    with LOCK:
+        c = cfg_of(jid)
+        rt = RT.setdefault(jid, Runtime())
+        if c.get("paused"):
+            return
+        live = rt.runner is not None and rt.runner.alive()
+        if not (c.get("active") and c.get("run") and (live or rt.retry_at)):
+            raise ValueError("the job isn't running")
+        if rt.stop_reason:
+            raise ValueError("the job is already stopping")
+        c["paused"] = now()
+        rid = c["run"]
+        add_note(jid, rid, "paused" + (f" ({who})" if who else ""), c["paused"])
+        if live:
+            _stop_run(jid, rt, "paused")        # _finish() marks the run paused
+        else:
+            rt.retry_at = None
+            update_run(jid, rid, status="paused", reason="paused")
+        save()
+    log.info("job %s: paused", c["name"])
+
+
+def resume(jid, who=""):
+    with LOCK:
+        c = cfg_of(jid)
+        rt = RT.setdefault(jid, Runtime())
+        if not c.get("paused"):
+            raise ValueError("the job isn't paused")
+        if rt.runner is not None:
+            raise ValueError("the job is still stopping; try again in a few seconds")
+        c.pop("paused")
+        _pause_ended(jid, c["run"], "resumed" + (f" ({who})" if who else ""))
+        rt.retries = 0
+        _launch(jid, c, c["run"], True, "resumed after pause")
+        save()
+
+
+def _pause_ended(jid, rid, text):
+    """Close the open pause of a run: a note, and the time added to paused_s."""
+    info = run_info(jid, rid)
+    lst = notes(jid, rid)
+    start = next((n["t"] for n in reversed(lst) if n["text"].startswith("paused")), None)
+    t = now()
+    add_note(jid, rid, text, t)
+    if start:
+        update_run(jid, rid, paused_s=info.get("paused_s", 0) + max(0, t - start))
 
 
 def delete_job(jid):
@@ -573,7 +634,7 @@ def delete_job(jid):
 
 def delete_run(jid, rid):
     c = cfg_of(jid)
-    if c.get("run") == rid and running(jid):
+    if c.get("run") == rid and (running(jid) or c.get("paused")):
         raise ValueError("this run is still going; stop the job first")
     if not re.fullmatch(r"[\w-]+", rid):
         raise ValueError("bad run id")
@@ -635,12 +696,12 @@ def _exclusive_for_label(label):
     return bool(c.get("exclusive", True)) if c else True
 
 
-def _release_instruments(c, run_over):
+def _release_instruments(c, run_over, force_local=False):
     """Free the job's instruments; at the real end of a run, optionally return them
     to front panel control."""
     release = getattr(W.GW, "release_owner", None)      # absent in the self-test's stub
     used = release(_label(c)) if release else []
-    if run_over and c.get("local_at_end") and used:
+    if run_over and (force_local or c.get("local_at_end")) and used:
         for key in used:
             try:
                 W.GW.go_to_local(key)
@@ -662,6 +723,12 @@ def _finish(jid, c, rt):
     retrying = not rt.stop_reason and (
         (res.get("signal") and st != "Failed")
         or (st == "Failed" and c.get("on_error") == "retry" and rt.retries < c.get("max_retries", 10)))
+    if rt.stop_reason == "paused":
+        _release_instruments(c, True, force_local=True)
+        update_run(jid, rid, status="paused", reason="paused")
+        log.info("job %s: run %s paused", c["name"], rid)
+        save()
+        return
     _release_instruments(c, not retrying)
     if rt.stop_reason:
         reason = rt.stop_reason
@@ -735,8 +802,8 @@ def _tick_job(jid, c, rt, t):
             elif c.get("stop_at") and t >= c["stop_at"]:
                 _stop_run(jid, rt, "stop time")
             elif c.get("stop_after_s"):
-                started = run_info(jid, c["run"]).get("started", t)
-                if t - started >= c["stop_after_s"]:
+                info = run_info(jid, c["run"])
+                if t - info.get("started", t) - info.get("paused_s", 0) >= c["stop_after_s"]:
                     _stop_run(jid, rt, "time limit")
             return
         _finish(jid, c, rt)
@@ -744,11 +811,15 @@ def _tick_job(jid, c, rt, t):
     if not c.get("active"):
         return
     if c.get("stop_at") and t >= c["stop_at"]:
-        if c.get("run") and run_info(jid, c["run"]).get("status") in ("running", "retrying"):
+        if c.get("run") and run_info(jid, c["run"]).get("status") in ("running", "retrying", "paused"):
+            if c.pop("paused", None):
+                _pause_ended(jid, c["run"], "stop time")
             update_run(jid, c["run"], status="finished", ended=t, reason="stop time")
         c["active"] = False
         c["next_start"] = None
         save()
+        return
+    if c.get("paused"):
         return
     if rt.retry_at:
         if t >= rt.retry_at:
@@ -770,6 +841,9 @@ def _resume_at_boot():
             continue
         rid = c.get("run")
         info = run_info(jid, rid) if rid else {}
+        if c.get("paused") and info.get("status") == "running":
+            update_run(jid, rid, status="paused", reason="paused")   # stopped mid-pause
+            continue
         if info.get("status") not in ("running", "retrying"):
             continue                            # armed and waiting: tick() handles next_start
         if c.get("stop_at") and now() >= c["stop_at"]:
@@ -839,11 +913,13 @@ def job_status(c):
     jid = c["id"]
     rt = RT.get(jid)
     r = rt.runner if rt else None
-    d = {**c, "running": bool(r and r.alive()), "retry_at": rt.retry_at if rt else None,
-         "retries": rt.retries if rt else 0, "stopping": bool(rt and rt.stop_reason and r and r.alive())}
+    # a runner stays until _finish() has recorded how its run ended
+    d = {**c, "running": r is not None, "retry_at": rt.retry_at if rt else None,
+         "retries": rt.retries if rt else 0, "stopping": bool(rt and rt.stop_reason and r and r.alive()),
+         "pausing": bool(rt and rt.stop_reason == "paused" and r and r.alive())}
     if c.get("run"):
         info = run_info(jid, c["run"])
-        d["run_info"] = {k: info.get(k) for k in ("id", "started", "ended", "status", "reason", "resumes", "retries")}
+        d["run_info"] = {k: info.get(k) for k in ("id", "started", "ended", "status", "reason", "resumes", "retries", "paused_s")}
         p = os.path.join(run_dir(jid, c["run"]), "data.csv")
         d["data_bytes"] = os.path.getsize(p) if os.path.exists(p) else 0
         prog = read_json(os.path.join(run_dir(jid, c["run"]), "progress.json"))

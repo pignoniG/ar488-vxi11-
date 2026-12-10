@@ -416,7 +416,9 @@ const durShort = s => { s = Math.round(s); const parts = [[86400, "d"], [3600, "
 const kb = n => n < 1024 ? `${n} B` : n < 1048576 ? `${(n/1024).toFixed(0)} kB` : `${(n/1048576).toFixed(1)} MB`;
 
 function jobState(j) {
+  if (j.pausing) return '<span class="pill warn">pausing</span>';
   if (j.stopping) return '<span class="pill warn">stopping</span>';
+  if (j.paused) return `<span class="pill acc" title="The run stays open: Resume continues it">paused ${when(j.paused)}</span>`;
   if (j.running) return '<span class="pill ok">running</span>';
   if (j.active && j.retry_at) return `<span class="pill warn" title="${esc(j.run_info && j.run_info.reason)}">retry at ${when(j.retry_at)}</span>`;
   if (j.active && j.next_start) return `<span class="pill acc">starts ${when(j.next_start)}</span>`;
@@ -468,17 +470,18 @@ function drawJobs() {
     const r = j.run_info || {}, prog = j.progress && j.progress.progress > 0 && j.running ? ` · ${j.progress.progress.toFixed(0)} %` : "";
     const cur = r.id ? `${r.started ? when(r.started) : r.id}${j.data_bytes ? " · " + kb(j.data_bytes) : ""}${prog}${j.kind === "logger" && j.running ? ` · ${j.count} pts` : ""}` : "–";
     const err = j.errors ? ` <span class="pill warn" title="${esc(j.last_error)}">${j.errors} errors</span>` : "";
-    const msg = (j.progress && j.running && j.progress.message) || (j.kind === "logger" && j.running ? j.last_reply : "") || (!j.running && r.reason) || "";
+    const msg = j.paused ? "" : (j.progress && j.running && j.progress.message) || (j.kind === "logger" && j.running ? j.last_reply : "") || (!j.running && r.reason) || "";
     return `<tr style="${j.id === JSEL ? "background:var(--soft)" : ""}"><td><a href="javascript:selJob('${j.id}')">${esc(j.name)}</a></td><td>${jobWhat(j)}</td><td class="mut">${esc(schedText(j))}</td>
       <td>${jobState(j)}${err}<div class="mut">${esc(msg)}</div></td><td class="mut">${cur}</td>
-      <td><div class="bar" style="gap:4px;justify-content:flex-end">${j.active || j.running ? `<button class="sm" onclick="jobAct('${j.id}','stop')">Stop</button>` : (j.start_at && j.start_at > S.now ? `<button class="sm" title="Arm it: the run begins at its start time" onclick="jobAct('${j.id}','start')">Start at ${when(j.start_at)}</button>` : `<button class="sm" onclick="jobAct('${j.id}','start')">Start</button>`)}
+      <td><div class="bar" style="gap:4px;justify-content:flex-end">${j.paused ? `<button class="sm" title="Continue the same run" onclick="jobAct('${j.id}','resume')">Resume</button>`
+        : j.active && (j.running || j.retry_at) && !j.stopping ? `<button class="sm" title="Free the instruments (front panel works) but keep the run open; Resume continues it" onclick="jobAct('${j.id}','pause')">Pause</button>` : ""}${j.active || j.running ? `<button class="sm" onclick="jobAct('${j.id}','stop')">Stop</button>` : (j.start_at && j.start_at > S.now ? `<button class="sm" title="Arm it: the run begins at its start time" onclick="jobAct('${j.id}','start')">Start at ${when(j.start_at)}</button>` : `<button class="sm" onclick="jobAct('${j.id}','start')">Start</button>`)}
       <button class="sm" onclick="editJob('${j.id}')">Edit</button></div></td></tr>`; }).join("")
     || '<tr><td colspan="6" class="mut">No jobs yet. A job logs an instrument, or runs a script or pymeasure procedure, on its own: on a schedule, and again after a reboot.</td></tr>';
   $("#jfoot").innerHTML = JINFO.python ? `Scripts run with ${esc(JINFO.python)}${JINFO.pymeasure ? ` · pymeasure ${esc(JINFO.pymeasure)}` : ""}` : `<span class="err">No python with pymeasure found: only query loggers can run. Re-run install.sh.</span>`;
 }
 async function jobAct(id, a) {
   if (a === "delete" && !confirm("Delete this job and all its runs and data?")) return;
-  const r = await act(() => api(`/api/jobs/${id}/${a}`, {}), {start:"Started", stop:"Stopping…", delete:"Deleted"}[a]);
+  const r = await act(() => api(`/api/jobs/${id}/${a}`, {}), {start:"Started", stop:"Stopping…", pause:"Pausing…", resume:"Resumed", delete:"Deleted"}[a]);
   if (r && a === "delete") { $("#jedit").classList.add("hide"); if (JSEL === id) JSEL = null, $("#jres").innerHTML = ""; }
   await PAGES_RENDER.jobs.live();
   if (r && a === "start" && JSEL === id) setTimeout(loadRuns, 1500);

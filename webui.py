@@ -1182,7 +1182,7 @@ class Handler(BaseHTTPRequestHandler):
                 jobs.activate(jid)
             log.info("job %s saved by %s", body.get("name"), who)
             return {"ok": True, "id": jid}
-        m = re.fullmatch(r"/api/jobs/([0-9a-f]{8})/(start|stop|delete)", p)
+        m = re.fullmatch(r"/api/jobs/([0-9a-f]{8})/(start|stop|pause|resume|delete)", p)
         if m:
             jid, act = m.groups()
             name = jobs.cfg_of(jid)["name"]
@@ -1190,6 +1190,10 @@ class Handler(BaseHTTPRequestHandler):
                 jobs.activate(jid)
             elif act == "stop":
                 jobs.deactivate(jid, f"stopped from the web ({who})")
+            elif act == "pause":
+                jobs.pause(jid, who)
+            elif act == "resume":
+                jobs.resume(jid, who)
             else:
                 jobs.delete_job(jid)
             log.info("job %s: %s from %s", name, act, who)
