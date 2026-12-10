@@ -1018,7 +1018,7 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/password":
                 new = str(body.get("new", ""))
                 if has_password() and not self._logged_in():
-                    return self._send(403, {"error": "Log in first"})
+                    return self._send(403, {"error": "Log in first", "login": True})
                 if len(new) < MIN_PW:
                     return self._send(400, {"error": f"Use at least {MIN_PW} characters"})
                 set_password(new)
@@ -1031,7 +1031,7 @@ class Handler(BaseHTTPRequestHandler):
             if not has_password():
                 return self._send(403, {"error": "Set a password on the Settings page first"})
             if not self._logged_in():
-                return self._send(403, {"error": "Log in to make changes"})
+                return self._send(403, {"error": "Log in to make changes", "login": True})
             return self._send(200, self._post(p, body))
         except (ValueError, KeyError, IOError_) as e:
             msg = f"unknown instrument {e}" if isinstance(e, KeyError) else str(e)

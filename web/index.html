@@ -56,6 +56,9 @@ label.f{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--su
 .consolelog div{padding:2px 0;border-bottom:.5px solid var(--line)}
 canvas{width:100%;height:280px;display:block}
 .hide{display:none!important}
+dialog#loginDlg{border:.5px solid var(--line2);border-radius:12px;background:var(--card);color:var(--text);padding:16px 18px;width:min(360px,calc(100vw - 32px));box-sizing:border-box}
+dialog#loginDlg::backdrop{background:rgba(0,0,0,.35)}
+dialog#loginDlg h2{margin:0 0 4px}dialog#loginDlg input{width:100%;box-sizing:border-box;margin:10px 0 4px}
 .tabs{display:flex;gap:4px;margin-bottom:12px}
 .tabs button.on{background:var(--accbg);color:var(--acc);border-color:var(--acc)}
 button.busy{cursor:progress}button.busy::after{content:" …"}
@@ -85,6 +88,12 @@ nav.open{display:block}.menu{display:inline-block}main{padding:14px 16px 60px}}
 </main>
 </div>
 <div id="toast" role="status" aria-live="polite"></div>
+<dialog id="loginDlg" aria-labelledby="ld-title"><form method="dialog" id="ld-form">
+  <h2 id="ld-title">Log in</h2><div class="sub" id="ld-why">This needs the gateway password.</div>
+  <input type="password" id="ld-pw" placeholder="password" autocomplete="current-password" aria-label="Password">
+  <div class="err" id="ld-err" role="alert" style="min-height:1.5em"></div>
+  <div class="bar" style="justify-content:flex-end"><button type="button" id="ld-cancel">Cancel</button><button class="pri" id="ld-ok">Log in</button></div>
+</form></dialog>
 <script>
 "use strict";
 const ICON = {
@@ -107,16 +116,55 @@ let S = null, CUR = "", TIMER = null;
 document.getElementById("nav").insertAdjacentHTML("beforeend",
   PAGES.map(([k,t]) => `<a href="#${k}" id="nav-${k}">${svg(ICON[k])}${t}</a>`).join(""));
 
-async function api(path, body) {
-  if (body !== undefined && S && S.auth && !S.auth.logged_in && !/\/api\/(login|logout|password)$/.test(path))
-    throw new Error(S.auth.has_password ? "Log in first (Settings page)" : "Set a password first (Settings page)");
-  const opt = body === undefined ? {} : {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)};
+const AUTH_FREE = /\/api\/(login|logout|password)$/, POLLED = /^\/api\/(status|trace)\b/;
+async function api(path, body, again) {
+  const post = body !== undefined, ask = !again && !AUTH_FREE.test(path) && (post || !POLLED.test(path));
+  if (post && ask && S && S.auth && !S.auth.logged_in) {
+    if (!S.auth.has_password) throw new Error("Set a password first (Settings page)");
+    if (!await askLogin()) throw new Error("Not logged in: nothing was changed");
+    return api(path, body, true);
+  }
+  const opt = post ? {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)} : {};
   const r = await fetch(path, opt);
   let d = {};
   try { d = await r.json(); } catch (e) {}
+  if (!r.ok && d.login && ask && (!S || !S.auth || S.auth.has_password)) {      // e.g. the session ran out
+    if (S && S.auth) S.auth.logged_in = false;
+    if (!await askLogin()) throw new Error(post ? "Not logged in: nothing was changed" : "Not logged in");
+    return api(path, body, true);
+  }
   if (!r.ok) throw new Error(d.error || `${r.status} ${r.statusText}`);
   return d;
 }
+/* login box: opens wherever the password is needed; resolves true once logged in */
+let LOGIN_WAIT = null;
+function askLogin(why) {
+  if (LOGIN_WAIT) return LOGIN_WAIT;
+  const dlg = $("#loginDlg"), pw = $("#ld-pw"), err = $("#ld-err"), ok = $("#ld-ok");
+  $("#ld-why").textContent = why || "This needs the gateway password.";
+  pw.value = ""; err.textContent = "";
+  LOGIN_WAIT = new Promise(resolve => {
+    const done = v => { dlg.onsubmit = dlg.oncancel = $("#ld-cancel").onclick = null; if (dlg.open) dlg.close(); LOGIN_WAIT = null; resolve(v); };
+    $("#ld-cancel").onclick = () => done(false);
+    dlg.oncancel = e => { e.preventDefault(); done(false); };          // Escape
+    dlg.onsubmit = async e => {
+      e.preventDefault();
+      if (!pw.value) { err.textContent = "Enter the password"; pw.focus(); return; }
+      ok.disabled = true; err.textContent = "";
+      try { await api("/api/login", {password: pw.value}); }
+      catch (x) { err.textContent = x.message; pw.select(); ok.disabled = false; return; }
+      ok.disabled = false;
+      if (S && S.auth) S.auth.logged_in = true;
+      done(true); toast("Logged in");
+      await refresh();
+      document.querySelectorAll(".needlogin").forEach(el => el.remove());
+    };
+    dlg.showModal(); pw.focus();
+  });
+  return LOGIN_WAIT;
+}
+/* "Log in" links and the top pill: log in here, then redraw the page unless an editor has unsaved changes */
+async function loginHere() { if (await askLogin("Log in to make changes.") && !unsaved()) route(); }
 function toast(msg, bad) {
   const el = document.createElement("div");
   el.innerHTML = `<span class="${bad ? "err" : ""}">${esc(msg)}</span>${bad ? '<span class="mut" style="flex:none" aria-label="Dismiss">✕</span>' : ""}`;
@@ -171,7 +219,7 @@ const unsaved = () => [...document.querySelectorAll("#jedit,#sedit")].some(e => 
 const discardOk = () => !unsaved() || confirm("Discard your unsaved changes?");
 function closeEditor(id) { if (!discardOk()) return; const el = $("#" + id); el.dataset.dirty = ""; el.classList.add("hide"); }
 document.addEventListener("keydown", e => {
-  if (e.key !== "Escape") return;
+  if (e.key !== "Escape" || $("#loginDlg").open) return;
   const open = ["sedit", "jedit", "iedit"].find(id => { const el = $("#" + id); return el && !el.classList.contains("hide"); });
   if (open === "iedit") $("#iedit").classList.add("hide"); else if (open) closeEditor(open);
 });
@@ -189,8 +237,9 @@ const BAUDS = [300, 600, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200];
 const canEdit = () => S && S.auth.logged_in;
 let LASTOK = 0;
 const authPill = () => S.auth.logged_in ? `<a class="pill ok" href="#settings" title="Settings: log out or change the password">Logged in</a>`
-  : `<a class="pill warn" href="#settings" title="Changes need the password">${S.auth.has_password ? "Read-only · Log in" : "Read-only · Set a password"}</a>`;
-const needLogin = () => canEdit() ? "" : `<div class="card" style="margin-bottom:12px"><span class="sub">${S && S.auth.has_password ? "Read-only. <a href='#settings'>Log in</a> to make changes." : "Read-only. <a href='#settings'>Set a password</a> to enable changes."}</span></div>`;
+  : S.auth.has_password ? `<a class="pill warn" href="#settings" onclick="loginHere();return false" title="Changes need the password">Read-only · Log in</a>`
+  : `<a class="pill warn" href="#settings" title="Changes need the password">Read-only · Set a password</a>`;
+const needLogin = () => canEdit() ? "" : `<div class="card needlogin" style="margin-bottom:12px"><span class="sub">${S && S.auth.has_password ? "Read-only. <a href='#settings' onclick='loginHere();return false'>Log in</a> to make changes." : "Read-only. <a href='#settings'>Set a password</a> to enable changes."}</span></div>`;
 
 async function refresh() {
   const wasLocked = !!(S && S.login_required);
@@ -738,7 +787,7 @@ PAGES_RENDER.traffic = {
   async live() {
     if (TPAUSE) return;
     try { const d = await api(`/api/trace?since=${TSEQ}`); if (d.rows.length) { TROWS = TROWS.concat(d.rows).slice(-2000); TSEQ = TROWS[TROWS.length-1].seq; } }
-    catch (e) { const el = $("#ttab"); if (el && !canEdit()) el.innerHTML = `<tr><td colspan="6" class="mut">Log in on the <a href="#settings">Settings</a> page to see the traffic.</td></tr>`; return; }
+    catch (e) { const el = $("#ttab"); if (el && !canEdit()) el.innerHTML = `<tr><td colspan="6" class="mut"><a href="#settings" onclick="loginHere();return false">Log in</a> to see the traffic.</td></tr>`; return; }
     drawTrace();
   }
 };
