@@ -7,10 +7,10 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='4' width='14' height='8' rx='2' fill='%23378ADD'/%3E%3C/svg%3E">
 <style>
 :root{--bg:#f6f5f2;--card:#fff;--soft:#f1efe8;--text:#22221f;--sub:#5f5e5a;--mut:#888780;--line:rgba(0,0,0,.12);--line2:rgba(0,0,0,.22);
---acc:#185fa5;--accbg:#e6f1fb;--ok:#3b6d11;--okbg:#eaf3de;--warn:#854f0b;--warnbg:#faeeda;--bad:#a32d2d;--badbg:#fcebeb;--r:8px;
+--acc:#185fa5;--accbg:#e6f1fb;--c1:#c2410c;--c2:#15803d;--c3:#7e22ce;--c4:#0e7490;--ok:#3b6d11;--okbg:#eaf3de;--warn:#854f0b;--warnbg:#faeeda;--bad:#a32d2d;--badbg:#fcebeb;--r:8px;
 --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color-scheme:light}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#1b1b19;--card:#252523;--soft:#2c2c2a;--text:#ecebe6;--sub:#b4b2a9;--mut:#888780;--line:rgba(255,255,255,.12);--line2:rgba(255,255,255,.24);
---acc:#85b7eb;--accbg:#0c447c;--ok:#c0dd97;--okbg:#27500a;--warn:#fac775;--warnbg:#633806;--bad:#f7c1c1;--badbg:#791f1f;color-scheme:dark}}
+--acc:#85b7eb;--accbg:#0c447c;--c1:#fb923c;--c2:#4ade80;--c3:#c084fc;--c4:#22d3ee;--ok:#c0dd97;--okbg:#27500a;--warn:#fac775;--warnbg:#633806;--bad:#f7c1c1;--badbg:#791f1f;color-scheme:dark}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
 a{color:var(--acc)}
@@ -56,7 +56,7 @@ label.f{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--su
 .consolelog div{padding:2px 0;border-bottom:.5px solid var(--line)}
 canvas{width:100%;height:280px;display:block}
 .anp{margin-top:14px;padding-top:10px;border-top:.5px solid var(--line)}.anstats{grid-template-columns:repeat(auto-fit,minmax(104px,1fr));margin:8px 0;gap:8px}
-.anc{position:relative}.ansel{position:absolute;top:8px;bottom:22px;background:var(--accbg);opacity:.55;pointer-events:none;border-left:1px solid var(--acc);border-right:1px solid var(--acc)}
+.anc{position:relative}.anst{margin:8px 0}.anst td,.anst th{white-space:nowrap}.sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}.ansel{position:absolute;top:8px;bottom:22px;background:var(--accbg);opacity:.55;pointer-events:none;border-left:1px solid var(--acc);border-right:1px solid var(--acc)}
 canvas.antime{cursor:crosshair;touch-action:pan-y}
 .hide{display:none!important}
 dialog#loginDlg{border:.5px solid var(--line2);border-radius:12px;background:var(--card);color:var(--text);padding:16px 18px;width:min(360px,calc(100vw - 32px));box-sizing:border-box}
@@ -688,9 +688,11 @@ function anWindow() {
   if (AN.preset > 0) return [(anRunning() ? Date.now() / 1000 : (AN.meta && AN.meta.last) || Date.now() / 1000) - AN.preset, null];
   return [null, null];
 }
+const anParts = f => f.split(";").map(x => x.trim()).filter(Boolean);
+const anColor = k => k ? `var(--c${k % 5})` : "var(--acc)";
 function anNeeded() {
   const s = new Set();
-  for (const tr of AN.traces) { try { anParse(tr.f).used.forEach(c => s.add(c)); } catch (e) {} }
+  for (const tr of AN.traces) for (const f of anParts(tr.f)) { try { anParse(f).used.forEach(c => s.add(c)); } catch (e) {} }
   if (AN.x !== "time" && AN.cols.includes(AN.x)) s.add(AN.x);
   return [...s];
 }
@@ -775,13 +777,18 @@ function anAdd() {
   AN.traces.push({f:c && !/^[A-Za-z_]\w*$/.test(c) ? `[${c}]` : c, kind:"time"}); anSave(); anPanels(); anDraw();
   const el = $(`#an-f-${AN.traces.length - 1}`); if (el) { el.focus(); el.select(); }
 }
-function anValues(tr) {           // the formula over the loaded interval
-  const d = AN.data, p = anParse(tr.f);
-  if (!p.used.every(c => c in d.cols)) return null;           // still loading
+function anValues(tr) {           // each of the plot's formulas (separated by ;) over the loaded interval: [{f, y}]
+  const d = AN.data, parts = anParts(tr.f), out = [];
+  if (!parts.length) throw new Error("empty formula");
   const t = d.t, trel = new Float64Array(t.length); for (let i = 0; i < t.length; i++) trel[i] = t[i] - t[0];
-  let y = anEval(p.ast, {cols:d.cols, trel});
-  if (typeof y === "number") y = new Float64Array(t.length).fill(y);
-  return y;
+  for (const [k, f] of parts.entries()) {
+    let p; try { p = anParse(f); } catch (e) { throw new Error(parts.length > 1 ? `${f}: ${e.message}` : e.message); }
+    if (!p.used.every(c => c in d.cols)) return null;           // still loading
+    let y = anEval(p.ast, {cols:d.cols, trel});
+    if (typeof y === "number") y = new Float64Array(t.length).fill(y);
+    out.push({f, y});
+  }
+  return out;
 }
 function anStats(xs, ys) {
   let n = 0, s = 0, mn = Infinity, mx = -Infinity;
@@ -792,6 +799,12 @@ function anStats(xs, ys) {
   return {n, mean, sd:n > 1 ? Math.sqrt(ss / (n - 1)) : NaN, min:n ? mn : NaN, max:n ? mx : NaN, slope:sxx > 0 ? sxy / sxx : NaN};
 }
 const statBox = list => list.map(([k, v, raw]) => `<div class="stat"><span class="mut">${k}</span><b class="mono" style="font-size:15px">${raw ? v : fmt(v)}</b></div>`).join("");
+function anStatsShow(el, rows) {   // rows: [{f, items:[[name, value, raw]]}]; tiles for one series, a table for several
+  if (rows.length === 1) { el.className = "grid anstats"; el.innerHTML = statBox(rows[0].items); return; }
+  el.className = "tw";
+  el.innerHTML = `<table class="anst"><thead><tr><th></th>${rows[0].items.map(x => `<th>${x[0]}</th>`).join("")}</tr></thead><tbody>${rows.map((r, k) =>
+    `<tr><td class="mono"><span class="sw" style="background:${anColor(k)}"></span>${esc(r.f)}</td>${r.items.map(([, v, raw]) => `<td class="mono">${raw ? v : fmt(v)}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+}
 function medianStep(t) {
   const s = []; const st = Math.max(1, Math.floor(t.length / 2000));
   for (let i = st; i < t.length; i += st) s.push(t[i] - t[i - 1]);
@@ -819,43 +832,47 @@ function anDraw() {
   const isTime = AN.x === "time", xs = isTime ? d.t : d.cols[AN.x];
   AN.traces.forEach((tr, i) => {
     const c = $(`#an-c-${i}`), e = $(`#an-e-${i}`), st = $(`#an-s-${i}`); if (!c) return;
-    let y; e.textContent = ""; e.className = "err";
-    try { y = anValues(tr); } catch (x) { e.textContent = x.message; st.innerHTML = ""; plot(c, [], [], {}); return; }
-    if (!y) return;
+    let ser; e.textContent = ""; e.className = "err";
+    try { ser = anValues(tr); } catch (x) { e.textContent = x.message; st.innerHTML = ""; plot(c, [], {}); return; }
+    if (!ser) return;
     if (tr.kind === "adev") {
-      const dt = medianStep(d.t), a = adevOf(y, dt), s = anStats(null, y);
+      const dt = medianStep(d.t);
       let gaps = 0; for (let k = 1; k < d.t.length; k++) if (d.t[k] - d.t[k - 1] > dt * 5) gaps++;
-      const lo = a.reduce((b, p) => !b || p[1] < b[1] ? p : b, null);
-      st.innerHTML = statBox([["Lowest σ", lo ? lo[1] : NaN], ["at τ", lo ? fmtS(lo[0]) : "–", 1], ["Lowest, ppm of mean", lo ? lo[1] / Math.abs(s.mean) * 1e6 : NaN],
-        ["τ0 (spacing)", fmtS(dt), 1], ["Points", s.n, 1]]);
+      const res = ser.map(({f, y}) => { const a = adevOf(y, dt), s = anStats(null, y), lo = a.reduce((b, p) => !b || p[1] < b[1] ? p : b, null);
+        return {f, a, items:[["Lowest σ", lo ? lo[1] : NaN], ["at τ", lo ? fmtS(lo[0]) : "–", 1], ["Lowest, ppm of mean", lo ? lo[1] / Math.abs(s.mean) * 1e6 : NaN],
+          ["τ0 (spacing)", fmtS(dt), 1], ["Points", s.n, 1]]}; });
+      anStatsShow(st, res);
       if (gaps) { e.className = "mut"; e.textContent = `The interval has ${gaps} gap${gaps > 1 ? "s" : ""}; the Allan deviation treats the readings as evenly spaced.`; }
-      plot(c, a.map(p => p[0]), a.map(p => p[1]), {logx:true, logy:true, dots:true, xunit:"s"});
+      plot(c, res.map(r => ({xs:r.a.map(p => p[0]), ys:r.a.map(p => p[1])})), {logx:true, logy:true, dots:true, xunit:"s"});
     } else if (tr.kind === "hist") {
-      const s = anStats(null, y), B = 50, h = new Array(B).fill(0), w = (s.max - s.min) / B || 1;
-      for (const v of y) if (isFinite(v)) h[Math.min(B - 1, Math.floor((v - s.min) / w))]++;
-      st.innerHTML = statBox([["Mean", s.mean], ["Std dev", s.sd], ["Min", s.min], ["Max", s.max], ["Points", s.n, 1]]);
-      plot(c, h.map((_, k) => s.min + (k + .5) * w), h, {bars:w});
+      const sts = ser.map(({y}) => anStats(null, y)), mn = Math.min(...sts.map(s => s.min)), mx = Math.max(...sts.map(s => s.max)), B = 50, w = (mx - mn) / B || 1;
+      const hs = ser.map(({y}) => { const h = new Array(B).fill(0); for (const v of y) if (isFinite(v)) h[Math.min(B - 1, Math.floor((v - mn) / w))]++; return h; });
+      anStatsShow(st, ser.map(({f}, k) => ({f, items:[["Mean", sts[k].mean], ["Std dev", sts[k].sd], ["Min", sts[k].min], ["Max", sts[k].max], ["Points", sts[k].n, 1]]})));
+      const xs = hs[0].map((_, k) => mn + (k + .5) * w);
+      plot(c, hs.map(h => ({xs, ys:h})), {bars:w});
     } else {
-      const s = anStats(isTime ? d.t : null, y), span = d.t.length > 1 ? d.t[d.t.length - 1] - d.t[0] : 0, perDay = span >= 86400;
-      st.innerHTML = statBox([["Last", y.length ? y[y.length - 1] : NaN], ["Mean", s.mean], ["Std dev", s.sd], ["Min", s.min], ["Max", s.max], ["Peak to peak", s.max - s.min],
-        ...(isTime ? [[perDay ? "Drift / day" : "Drift / hour", s.slope * (perDay ? 86400 : 3600)]] : []), ["Points", s.n, 1]]);
-      plot(c, xs || [], y, {time:isTime, notes:isTime ? AN.notes : [], dots:!isTime});
+      const span = d.t.length > 1 ? d.t[d.t.length - 1] - d.t[0] : 0, perDay = span >= 86400;
+      anStatsShow(st, ser.map(({f, y}) => { const s = anStats(isTime ? d.t : null, y);
+        return {f, items:[["Last", y.length ? y[y.length - 1] : NaN], ["Mean", s.mean], ["Std dev", s.sd], ["Min", s.min], ["Max", s.max], ["Peak to peak", s.max - s.min],
+          ...(isTime ? [[perDay ? "Drift / day" : "Drift / hour", s.slope * (perDay ? 86400 : 3600)]] : []), ["Points", s.n, 1]]}; }));
+      plot(c, ser.map(({y}) => ({xs:xs || [], ys:y})), {time:isTime, notes:isTime ? AN.notes : [], dots:!isTime});
     }
   });
 }
 const fmtS = s => !isFinite(s) ? "–" : s < 1 ? `${+(s * 1000).toPrecision(3)} ms` : s < 120 ? `${+s.toPrecision(3)} s` : s < 7200 ? `${+(s / 60).toPrecision(3)} min` : s < 172800 ? `${+(s / 3600).toPrecision(3)} h` : `${+(s / 86400).toPrecision(3)} d`;
 
 /* one chart: lines (min/max per pixel column), dots, bars; linear or log axes; drag to choose an interval on time charts */
-function plot(c, xs, ys, o) {
+function plot(c, S, o) {           // S: [{xs, ys}], one colour each
   const dpr = window.devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight;
   c.width = W * dpr; c.height = H * dpr;
   const g = c.getContext("2d"); g.scale(dpr, dpr); g.clearRect(0, 0, W, H);
-  const cs = getComputedStyle(document.documentElement), line = cs.getPropertyValue("--line"), sub = cs.getPropertyValue("--mut"), acc = cs.getPropertyValue("--acc");
+  const cs = getComputedStyle(document.documentElement), line = cs.getPropertyValue("--line"), sub = cs.getPropertyValue("--mut");
+  const pal = ["--acc", "--c1", "--c2", "--c3", "--c4"].map(v => cs.getPropertyValue(v).trim());
   g.font = "11px system-ui"; g.fillStyle = sub; g.strokeStyle = line; g.lineWidth = 1;
   c._ax = null; c.classList.toggle("antime", !!o.time);
   const fx = o.logx ? Math.log10 : v => v, fy = o.logy ? Math.log10 : v => v;
   let x0 = Infinity, x1 = -Infinity, lo = Infinity, hi = -Infinity, n = 0;
-  for (let i = 0; i < ys.length; i++) { const x = fx(xs[i]), y = fy(ys[i]); if (!isFinite(x) || !isFinite(y)) continue; n++;
+  for (const {xs, ys} of S) for (let i = 0; i < ys.length; i++) { const x = fx(xs[i]), y = fy(ys[i]); if (!isFinite(x) || !isFinite(y)) continue; n++;
     if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < lo) lo = y; if (y > hi) hi = y; }
   if (!n) { g.fillText("No data to show", 10, 20); return; }
   if (o.bars) { x0 -= o.bars / 2; x1 += o.bars / 2; lo = 0; }
@@ -880,35 +897,39 @@ function plot(c, xs, ys, o) {
   const xt = o.logx ? decades(x0, x1) : [0, 1, 2, 3, 4].map(k => x0 + span * k / 4);
   for (const x of xt) { if (o.logx) { g.beginPath(); g.moveTo(X(x) + .5, T); g.lineTo(X(x) + .5, H - B); g.stroke(); }
     g.fillText(xl(x), Math.min(Math.max(X(x), L + 24), W - 34), H - 6); }
-  g.strokeStyle = acc; g.fillStyle = acc; g.lineWidth = 1.5;
-  if (o.bars) {
-    const bw = Math.max(1, X(x0 + o.bars) - X(x0) - 1);
-    for (let i = 0; i < ys.length; i++) if (ys[i] > 0) g.fillRect(X(xs[i]) - bw / 2, Y(ys[i]), bw, Y(0) - Y(ys[i]));
-  } else if (o.dots && n > 1 && !o.logx) {
-    const st = Math.max(1, Math.floor(n / 20000));
-    for (let i = 0; i < ys.length; i += st) if (isFinite(xs[i]) && isFinite(ys[i])) g.fillRect(X(xs[i]) - 1, Y(ys[i]) - 1, 2, 2);
-  } else {
-    // a gap much longer than the usual spacing (job stopped, gateway restarted) breaks the line
-    const gap = o.logx ? Infinity : medianStep(xs) * 5 || Infinity, cols = Math.max(1, Math.round(W - L - R));
-    if (n > cols * 3 && !o.logx) {
-      let cur = -1, mn = 0, mx = 0, px = -Infinity, prevY = null;
-      const flush = () => { if (cur < 0) return; const x = L + cur + .5;
-        if (prevY !== null) g.lineTo(x, Y(mn)); else g.moveTo(x, Y(mn));
-        g.lineTo(x, Y(mx)); prevY = mx; };
-      g.beginPath();
-      for (let i = 0; i < ys.length; i++) { const v = ys[i], x = xs[i]; if (!isFinite(v)) continue;
-        if (x - px > gap) { flush(); cur = -1; prevY = null; }
-        px = x; const col = Math.floor(X(x) - L);
-        if (col !== cur) { flush(); cur = col; mn = mx = v; } else { if (v < mn) mn = v; if (v > mx) mx = v; } }
-      flush(); g.stroke();
+  S.forEach(({xs, ys}, k) => {
+    const col = pal[k % pal.length]; let n = 0; for (let i = 0; i < ys.length; i++) if (isFinite(ys[i]) && isFinite(xs[i])) n++;
+    g.strokeStyle = col; g.fillStyle = col; g.lineWidth = 1.5; g.globalAlpha = o.bars && S.length > 1 ? .55 : 1;
+    if (o.bars) {
+      const bw = Math.max(1, X(x0 + o.bars) - X(x0) - 1);
+      for (let i = 0; i < ys.length; i++) if (ys[i] > 0) g.fillRect(X(xs[i]) - bw / 2, Y(ys[i]), bw, Y(0) - Y(ys[i]));
+    } else if (o.dots && n > 1 && !o.logx) {
+      const st = Math.max(1, Math.floor(n / 20000));
+      for (let i = 0; i < ys.length; i += st) if (isFinite(xs[i]) && isFinite(ys[i])) g.fillRect(X(xs[i]) - 1, Y(ys[i]) - 1, 2, 2);
     } else {
-      g.beginPath(); let px = -Infinity, on = false;
-      for (let i = 0; i < ys.length; i++) { const x = fx(xs[i]), y = fy(ys[i]); if (!isFinite(x) || !isFinite(y)) { on = false; continue; }
-        on && xs[i] - px < gap ? g.lineTo(X(x), Y(y)) : g.moveTo(X(x), Y(y)); px = xs[i]; on = true; }
-      g.stroke();
-      if (o.dots || n < 200) for (let i = 0; i < ys.length; i++) { const x = fx(xs[i]), y = fy(ys[i]); if (isFinite(x) && isFinite(y)) { g.beginPath(); g.arc(X(x), Y(y), 2.2, 0, 7); g.fill(); } }
+      // a gap much longer than the usual spacing (job stopped, gateway restarted) breaks the line
+      const gap = o.logx ? Infinity : medianStep(xs) * 5 || Infinity, cols = Math.max(1, Math.round(W - L - R));
+      if (n > cols * 3 && !o.logx) {
+        let cur = -1, mn = 0, mx = 0, px = -Infinity, prevY = null;
+        const flush = () => { if (cur < 0) return; const x = L + cur + .5;
+          if (prevY !== null) g.lineTo(x, Y(mn)); else g.moveTo(x, Y(mn));
+          g.lineTo(x, Y(mx)); prevY = mx; };
+        g.beginPath();
+        for (let i = 0; i < ys.length; i++) { const v = ys[i], x = xs[i]; if (!isFinite(v)) continue;
+          if (x - px > gap) { flush(); cur = -1; prevY = null; }
+          px = x; const col = Math.floor(X(x) - L);
+          if (col !== cur) { flush(); cur = col; mn = mx = v; } else { if (v < mn) mn = v; if (v > mx) mx = v; } }
+        flush(); g.stroke();
+      } else {
+        g.beginPath(); let px = -Infinity, on = false;
+        for (let i = 0; i < ys.length; i++) { const x = fx(xs[i]), y = fy(ys[i]); if (!isFinite(x) || !isFinite(y)) { on = false; continue; }
+          on && xs[i] - px < gap ? g.lineTo(X(x), Y(y)) : g.moveTo(X(x), Y(y)); px = xs[i]; on = true; }
+        g.stroke();
+        if (o.dots || n < 200) for (let i = 0; i < ys.length; i++) { const x = fx(xs[i]), y = fy(ys[i]); if (isFinite(x) && isFinite(y)) { g.beginPath(); g.arc(X(x), Y(y), 2.2, 0, 7); g.fill(); } }
+      }
     }
-  }
+  });
+  g.globalAlpha = 1;
   if (o.time) {
     // run notes: dashed line and text at their time
     g.strokeStyle = sub; g.fillStyle = sub; g.setLineDash([4, 3]); g.lineWidth = 1; g.textAlign = "left";
@@ -940,15 +961,16 @@ document.addEventListener("pointerdown", e => {
 });
 function anCsv() {
   const d = AN.data; if (!d || !d.t.length) { toast("No data to download", true); return; }
-  const tr = AN.traces.filter(t => t.f), vals = tr.map(t => { try { return anValues(t); } catch (e) { return null; } });
-  const q = s => `"${String(s).replace(/"/g, '""')}"`, out = [["time", "local_time", ...tr.map(t => t.f)].map(q).join(",")];
+  const ser = AN.traces.flatMap(t => { try { return anValues(t) || []; } catch (e) { return []; } }).filter((s, k, a) => a.findIndex(x => x.f === s.f) === k);
+  const vals = ser.map(s => s.y), q = s => `"${String(s).replace(/"/g, '""')}"`, out = [["time", "local_time", ...ser.map(s => s.f)].map(q).join(",")];
   for (let i = 0; i < d.t.length; i++) out.push([d.t[i].toFixed(3), dtl(d.t[i]).replace("T", " "), ...vals.map(v => v && isFinite(v[i]) ? v[i] : "")].join(","));
   const j = JOBS.find(x => x.id === JSEL), name = `${(j ? j.name : "job").replace(/[^\w-]+/g, "_")}_${JRUN}_${dtl(d.t[0]).replace(/\D/g, "").slice(0, 12)}.csv`;
   const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([out.join("\n") + "\n"], {type:"text/csv"})); a.download = name;
   document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
 const AN_HELP = `<b>Formulas</b> use the run's columns by name (a name with odd characters goes in brackets: <span class="mono">[my col]</span>),
-  numbers (<span class="mono">1e-3</span>), <span class="mono">+ - * / ^</span> and parentheses. Each plot shows its formula over the interval above.
+  numbers (<span class="mono">1e-3</span>), <span class="mono">+ - * / ^</span> and parentheses. Each plot shows its formula over the interval above;
+  several formulas separated by <span class="mono">;</span> share one plot, each in its own colour (<span class="mono">hp3456; hp3456a</span>).
   <div class="tw" style="margin-top:6px"><table><tbody>
   <tr><td class="mono">hp3456a - hp3456</td><td>difference between two readings taken at the same time</td></tr>
   <tr><td class="mono">hp3456 / 0.1</td><td>current through a 0.1 Ω shunt, from its voltage</td></tr>

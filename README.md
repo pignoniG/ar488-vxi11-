@@ -234,7 +234,9 @@ results:
   as means of a few consecutive readings (shown next to the interval: the
   8-day, 700 000-row ADR1399 run comes as 232 000 means of 3), which keeps the
   Allan deviation right from that averaging time up; zoom in for every reading.
-- **Plots:** any number, each a formula over the run's columns shown as a
+- **Plots:** any number, each one or more formulas over the run's columns
+  (separated by `;`, e.g. `hp3456; hp3456a`: one colour each, statistics in a
+  table) shown as a
   *time series* (with last, mean, std dev, min, max, peak to peak and drift per
   hour or day), an *Allan deviation* (overlapping, about 10 averaging times per
   decade, with the lowest σ also in ppm of the mean) or a *histogram*. The X axis
