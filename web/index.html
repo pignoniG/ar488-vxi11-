@@ -577,10 +577,10 @@ async function saveJob(id, start) {
   if (r) { $("#jedit").classList.add("hide"); await PAGES_RENDER.jobs.live(); selJob(r.id); }
 }
 
-/* results: an interval of a run, plots of formulas over its columns (time series, Allan deviation, histogram) */
+/* results: an interval of a run, plots of formulas over its columns (time series, Allan deviation, spectrum, histogram) */
 const AN_MAX = 300000;           // points asked for; longer intervals come as block means
 const AN_PRESETS = [[0, "Whole run"], [600, "Last 10 min"], [3600, "Last hour"], [21600, "Last 6 hours"], [86400, "Last day"], [604800, "Last week"], [-1, "Chosen interval"]];
-const AN_KINDS = [["time", "Time series"], ["adev", "Allan deviation"], ["hist", "Histogram"]];
+const AN_KINDS = [["time", "Time series"], ["adev", "Allan deviation"], ["asd", "Spectrum (ASD)"], ["hist", "Histogram"]];
 const AN = {meta:null, data:null, range:null, stack:[], preset:0, x:"time", traces:[], notes:[], seq:0, lastLive:0, lastFull:0, cols:[]};
 const anInfo = s => { const el = $("#an-info"); if (el) el.textContent = s; };
 function anRestore() {
@@ -827,6 +827,52 @@ function adevOf(y, dt) {           // overlapping Allan deviation of evenly spac
   }
   return out;
 }
+function fft(re, im) {             // in place, radix 2; length a power of two
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) { let b = n >> 1; for (; j & b; b >>= 1) j ^= b; j ^= b;
+    if (i < j) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; } }
+  for (let len = 2; len <= n; len <<= 1) {
+    const a = -2 * Math.PI / len, wr = Math.cos(a), wi = Math.sin(a), h = len >> 1;
+    for (let i = 0; i < n; i += len) { let cr = 1, ci = 0;
+      for (let k = 0; k < h; k++) { const p = i + k, q = p + h, tr = re[q] * cr - im[q] * ci, ti = re[q] * ci + im[q] * cr;
+        re[q] = re[p] - tr; im[q] = im[p] - ti; re[p] += tr; im[p] += ti; const nr = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = nr; } } }
+}
+function asdOf(t, y, dt) {         // Welch: Hann window, 50 % overlap, linear trend removed per segment; one-sided, units/√Hz
+  // readings taken as evenly spaced within a stretch (no resampling: interpolating would filter the noise);
+  // a gap (> 5 spacings) or a missing value ends a stretch, and segments never span one
+  const runs = []; let cur = null;
+  for (let i = 0; i < y.length; i++) {
+    if (!isFinite(y[i]) || !isFinite(t[i])) { cur = null; continue; }
+    if (!cur || t[i] - cur.t[cur.t.length - 1] > dt * 5) { cur = {t:[], y:[]}; runs.push(cur); }
+    cur.t.push(t[i]); cur.y.push(y[i]);
+  }
+  const grids = runs.map(r => r.y);
+  let span = 0, steps = 0;                          // the mean spacing, for the frequency axis
+  for (const r of runs) if (r.t.length > 1) { span += r.t[r.t.length - 1] - r.t[0]; steps += r.t.length - 1; }
+  if (steps) dt = span / steps;
+  const longest = Math.max(0, ...grids.map(g => g.length));
+  if (longest < 16) return null;
+  let L = 2 ** Math.floor(Math.log2(longest / 4)); L = Math.min(65536, Math.max(16, L));
+  if (L > longest) L = 2 ** Math.floor(Math.log2(longest));
+  const w = new Float64Array(L); let sw = 0;
+  for (let i = 0; i < L; i++) { w[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / L); sw += w[i] * w[i]; }
+  const acc = new Float64Array(L / 2 + 1), re = new Float64Array(L), im = new Float64Array(L), xm = (L - 1) / 2;
+  let sxx = 0; for (let i = 0; i < L; i++) sxx += (i - xm) ** 2;
+  let K = 0, used = 0;
+  for (const g of grids) for (let s0 = 0; s0 + L <= g.length; s0 += L / 2) {
+    let m = 0, sxy = 0; for (let i = 0; i < L; i++) m += g[s0 + i]; m /= L;
+    for (let i = 0; i < L; i++) sxy += (i - xm) * (g[s0 + i] - m);
+    const b = sxy / sxx;
+    for (let i = 0; i < L; i++) { re[i] = (g[s0 + i] - m - b * (i - xm)) * w[i]; im[i] = 0; }
+    fft(re, im);
+    for (let k = 0; k <= L / 2; k++) acc[k] += re[k] * re[k] + im[k] * im[k];
+    K++;
+  }
+  for (const g of grids) if (g.length >= L) used += g.length;
+  const fs = 1 / dt, f = [], a = [];
+  for (let k = 1; k <= L / 2; k++) { const p = acc[k] / K / (fs * sw) * (k === L / 2 ? 1 : 2); f.push(k * fs / L); a.push(Math.sqrt(p)); }
+  return {f, a, K, df:fs / L, dt, stretches:runs.length, skipped:longest < L ? 0 : grids.filter(g => g.length < L).length, used};
+}
 function anDraw() {
   if (!$("#an-plots")) return;
   anControls();
@@ -847,6 +893,19 @@ function anDraw() {
       anStatsShow(st, res);
       if (gaps) { e.className = "mut"; e.textContent = `The interval has ${gaps} gap${gaps > 1 ? "s" : ""}; the Allan deviation treats the readings as evenly spaced.`; }
       plot(c, res.map(r => ({xs:r.a.map(p => p[0]), ys:r.a.map(p => p[1])})), {logx:true, logy:true, dots:true, xunit:"s"});
+    } else if (tr.kind === "asd") {
+      const dt = medianStep(d.t);
+      if (!isTime || !(dt > 0)) { e.textContent = "A spectrum needs the time axis."; st.innerHTML = ""; plot(c, [], {}); return; }
+      const res = ser.map(({f, y}) => { const r = asdOf(d.t, y, dt);
+        if (!r) return {f, r, items:[["Points", y.length, 1]]};
+        const top = r.a.filter((_, k) => r.f[k] >= r.f[r.f.length - 1] / 10).sort((p, q) => p - q);
+        return {f, r, items:[["White floor (median, top decade)", top[top.length >> 1]], ["Resolution", `${+r.df.toPrecision(3)} Hz`, 1], ["Lowest f", `${+r.f[0].toPrecision(3)} Hz`, 1],
+          ["Nyquist", `${+(0.5 / r.dt).toPrecision(3)} Hz`, 1], ["Averages", r.K, 1]]}; });
+      anStatsShow(st, res);
+      const r0 = res.find(x => x.r);
+      if (!r0) { e.textContent = "Too few evenly spaced readings for a spectrum (at least 16 in a row)."; plot(c, [], {}); return; }
+      if (r0.r.stretches > 1) { e.className = "mut"; e.textContent = `The interval has ${r0.r.stretches - 1} gap${r0.r.stretches > 2 ? "s" : ""}; segments don't span them${r0.r.skipped ? ` (${r0.r.skipped} stretch${r0.r.skipped > 1 ? "es" : ""} too short to use)` : ""}.`; }
+      plot(c, res.map(x => x.r ? {xs:x.r.f, ys:x.r.a} : {xs:[], ys:[]}), {logx:true, logy:true, xunit:"Hz"});
     } else if (tr.kind === "hist") {
       const sts = ser.map(({y}) => anStats(null, y)), mn = Math.min(...sts.map(s => s.min)), mx = Math.max(...sts.map(s => s.max)), B = 50, w = (mx - mn) / B || 1;
       const hs = ser.map(({y}) => { const h = new Array(B).fill(0); for (const v of y) if (isFinite(v)) h[Math.min(B - 1, Math.floor((v - mn) / w))]++; return h; });
@@ -1003,7 +1062,10 @@ const AN_HELP = `<b>Formulas</b> use the run's columns by name (a name with odd 
   <tr><td class="mono">x - mean(x)</td><td><span class="mono">mean(x)</span> is the interval's mean; <span class="mono">t</span> is seconds since the interval's start</td></tr>
   <tr><td class="mono">abs sqrt exp ln log10 pow min max</td><td>the usual functions, value by value</td></tr></tbody></table></div>
   <div style="margin-top:6px"><b>Interval:</b> drag across a time series to zoom in; Back returns to the previous one. Long intervals come as means of a few consecutive readings
-  (shown next to the interval), which keeps the Allan deviation right from that averaging time up. Plots and formulas are remembered per job in this browser.</div>`;
+  (shown next to the interval), which keeps the Allan deviation right from that averaging time up. Plots and formulas are remembered per job in this browser.</div>
+  <div style="margin-top:6px"><b>Spectrum (ASD):</b> amplitude spectral density in the formula's unit per √Hz (V/√Hz for volts), by Welch's method: Hann window, 50 % overlap,
+  each segment's linear trend removed, segments about a quarter of the longest unbroken stretch. Gaps (a pause, a restart) split the data; no segment spans one.
+  The white floor is the median over the top decade: for white noise, the noise in a bandwidth B is that × √B.</div>`;
 
 async function selJob(id) {
   JSEL = id; JRUN = null; AN.data = null; anRestore();

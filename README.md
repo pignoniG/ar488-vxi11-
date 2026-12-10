@@ -133,7 +133,7 @@ a LAN without internet, and it also works on a phone.
 | Dashboard | one card per bus (adapter, port, firmware, speed, instruments with activity, queue, locks), clients, Pi health, recent events |
 | Instruments | every instrument seen on a bus or used, with identity, notes and **aliases**. *Scan buses* finds them (`++fndl`). *Identify* sends `*IDN?` or `ID?` (only on request, because older HP instruments don't understand `*IDN?`). *Connect* shows the VISA string and a PyVISA example. |
 | Console | send commands and queries by hand, plus serial poll, device clear, trigger and local. It uses the same queue and locks as every client. Escapes `\n \r \t \xHH`; ↑ recalls history. |
-| Jobs | measurements the gateway runs by itself: query loggers, scripts and pymeasure procedures, started by hand or on a schedule, continued after a reboot. Every run's results: plots of formulas over its columns (time series, Allan deviation, histogram) over any interval, with statistics, downloads, output log. The *Scripts* tab lists the built-in scripts and holds your own. See [Jobs](#jobs). |
+| Jobs | measurements the gateway runs by itself: query loggers, scripts and pymeasure procedures, started by hand or on a schedule, continued after a reboot. Every run's results: plots of formulas over its columns (time series, Allan deviation, spectrum, histogram) over any interval, with statistics, downloads, output log. The *Scripts* tab lists the built-in scripts and holds your own. See [Jobs](#jobs). |
 | Traffic | live trace of every operation on every instrument: client, data (first 160 bytes), duration, errors. Kept in memory, last 2000. |
 | Clients | connected VXI-11 clients, their instruments and locks. *Disconnect* frees a lock held by a crashed program. |
 | Settings | password; FIFO hold time and log level; per bus: pinned port, serial speed, no-EOI addresses and timeout, IFC on open; adapter actions (reopen, pulse IFC, store bus name in the adapter's EEPROM); RS-232 instruments: add, edit, delete, *Find settings*; list of USB serial ports and what uses them; settings backup and restore |
@@ -249,7 +249,10 @@ results:
   table) shown as a
   *time series* (with last, mean, std dev, min, max, peak to peak and drift per
   hour or day), an *Allan deviation* (overlapping, about 10 averaging times per
-  decade, with the lowest σ also in ppm of the mean) or a *histogram*. The X axis
+  decade, with the lowest σ also in ppm of the mean), a *spectrum* (amplitude
+  spectral density per √Hz by Welch's method: Hann window, 50 % overlap, linear
+  trend removed per segment, never across a gap; with the white-noise floor) or
+  a *histogram*. The X axis
   can be a column instead of time (sweeps).
 - **Formulas:** column names (`[odd name]` in brackets), numbers, `+ - * / ^`,
   parentheses, and `abs sqrt exp ln log10 pow min max`, value by value;
