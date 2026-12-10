@@ -673,7 +673,7 @@ def _launch(jid, c, rid, resumed, note=""):
     c["run"] = rid
     if resumed:
         info = run_info(jid, rid)
-        update_run(jid, rid, status="running", resumes=info.get("resumes", []) + [{"t": now(), "why": note}])
+        update_run(jid, rid, status="running", reason="", resumes=info.get("resumes", []) + [{"t": now(), "why": note}])
     r.start()
     log.info("job %s: %s run %s%s", c["name"], "resumed" if resumed else "started", rid,
              f" ({note})" if note else "")

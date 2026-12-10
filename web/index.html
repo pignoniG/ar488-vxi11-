@@ -934,10 +934,30 @@ function plot(c, S, o) {           // S: [{xs, ys}], one colour each
   });
   g.globalAlpha = 1;
   if (o.time) {
-    // run notes: dashed line and text at their time
-    g.strokeStyle = sub; g.fillStyle = sub; g.setLineDash([4, 3]); g.lineWidth = 1; g.textAlign = "left";
-    for (const nt of o.notes || []) { if (nt.t < x0 || nt.t > x1) continue; const x = Math.round(X(nt.t)) + .5;
-      g.beginPath(); g.moveTo(x, T); g.lineTo(x, H - B); g.stroke(); g.fillText(nt.text.slice(0, 24), Math.min(x + 3, W - 60), T + 10); }
+    // run notes: dashed line and text at their time; a pause (paused ... resumed/stopped) is a shaded band
+    const notes = o.notes || [], marks = [];
+    for (let i = 0; i < notes.length; i++) {
+      const nt = notes[i];
+      if (/^paused\b/.test(nt.text)) {
+        const end = notes.slice(i + 1).find(n => /^(resumed|stopped|stop time)\b/.test(n.text));
+        const e = end ? end.t : Math.max(x1, nt.t);
+        if (e < x0 || nt.t > x1) continue;
+        const a = Math.max(L, X(Math.max(nt.t, x0))), b = Math.min(W - R, X(Math.min(e, x1)));
+        g.globalAlpha = .12; g.fillStyle = sub; g.fillRect(a, T, Math.max(1, b - a), H - B - T); g.globalAlpha = 1;
+        marks.push({t:nt.t, text:`paused ${durShort(e - nt.t)}${end ? "" : " so far"}`});
+        if (end) { marks.push({t:end.t, text:"", line:true}); i = notes.indexOf(end); }
+      } else marks.push({t:nt.t, text:nt.text.slice(0, 24)});
+    }
+    g.strokeStyle = sub; g.fillStyle = sub; g.setLineDash([4, 3]); g.lineWidth = 1;
+    const rows = [];                                // per row: the x where the last label ends
+    for (const m of marks) { if (m.t < x0 || m.t > x1) continue; const x = Math.round(X(m.t)) + .5;
+      g.beginPath(); g.moveTo(x, T); g.lineTo(x, H - B); g.stroke();
+      if (!m.text) continue;
+      const w = g.measureText(m.text).width, left = x + 3 + w > W - R;      // near the right edge: text on the left
+      const a = left ? x - 3 - w : x + 3, r = rows.findIndex(end => a > end + 6);
+      const row = r >= 0 ? r : rows.length;
+      if (row > 3) continue;                        // too crowded: the line stays, the list below has the text
+      rows[row] = a + w; g.textAlign = "left"; g.fillText(m.text, a, T + 10 + row * 13); }
     g.setLineDash([]);
     c._ax = {L, R:W - R, x0, x1};
   }

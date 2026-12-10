@@ -186,6 +186,7 @@ def main():
         nt = [n["text"] for n in c.req(f"/api/jobs/{jid}/runs/{rid}/notes")["notes"]]
         check(len(nt) == 2 and nt[0].startswith("paused") and nt[1].startswith("resumed"), f"pause notes {nt}")
         check(c.req(f"/api/jobs/{jid}/runs/{rid}")["paused_s"] >= 4, "paused time recorded")
+        check(job(c, jid)["run_info"]["reason"] == "", "the reason is cleared on resume")
         check(c.req(f"/api/jobs/{jid}/resume", {}).get("_status") == 400, "resume when not paused is refused")
 
         c.req(f"/api/jobs/{jid}/stop", {})
