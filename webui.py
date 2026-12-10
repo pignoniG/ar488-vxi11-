@@ -30,6 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 import jobs
+import series
 
 log = logging.getLogger("webui")
 
@@ -1116,7 +1117,7 @@ class Handler(BaseHTTPRequestHandler):
         raise ValueError(f"unknown request {p}")
 
     # jobs, runs and scripts
-    RUN_RE = re.compile(r"/api/jobs/([0-9a-f]{8})/runs/([\w.-]+?)(?:/(data\.csv|data|log|files|file|notes)(?:/(.+))?)?")
+    RUN_RE = re.compile(r"/api/jobs/([0-9a-f]{8})/runs/([\w.-]+?)(?:/(data\.csv|data|series|log|files|file|notes)(?:/(.+))?)?")
 
     def _jobs_get(self, path, q):
         if path == "/api/jobs":
@@ -1138,6 +1139,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {**jobs.read_data(jid, rid, int(q.get("offset", 0)),
                                                          max(1, min(200000, int(q.get("tail", 20000))))),
                                         "notes": jobs.notes(jid, rid)})
+            if what == "series":
+                num = lambda k: float(q[k]) if q.get(k) not in (None, "") else None
+                cols = [c for c in q.get("cols", "").split(",") if c]
+                body = series.series(os.path.join(jobs.run_dir(jid, rid), "data.csv"), cols,
+                                     num("from"), num("to"), int(q.get("max") or 0))
+                return self._send(200, body, "application/octet-stream")
             if what == "data.csv":
                 since = float(q["since"]) if q.get("since") not in (None, "") else None
                 return self._send(200, jobs.data_csv(jid, rid, since), "text/csv; charset=utf-8")

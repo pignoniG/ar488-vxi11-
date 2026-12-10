@@ -55,6 +55,9 @@ label.f{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--su
 .consolelog{max-height:60vh;overflow:auto;background:var(--soft);border-radius:var(--r);padding:8px 10px}
 .consolelog div{padding:2px 0;border-bottom:.5px solid var(--line)}
 canvas{width:100%;height:280px;display:block}
+.anp{margin-top:14px;padding-top:10px;border-top:.5px solid var(--line)}.anstats{grid-template-columns:repeat(auto-fit,minmax(104px,1fr));margin:8px 0;gap:8px}
+.anc{position:relative}.ansel{position:absolute;top:8px;bottom:22px;background:var(--accbg);opacity:.55;pointer-events:none;border-left:1px solid var(--acc);border-right:1px solid var(--acc)}
+canvas.antime{cursor:crosshair;touch-action:pan-y}
 .hide{display:none!important}
 dialog#loginDlg{border:.5px solid var(--line2);border-radius:12px;background:var(--card);color:var(--text);padding:16px 18px;width:min(360px,calc(100vw - 32px));box-sizing:border-box}
 dialog#loginDlg::backdrop{background:rgba(0,0,0,.35)}
@@ -397,7 +400,7 @@ async function cio(op) {
 }
 
 /* ---------------- jobs ---------------- */
-let JOBS = [], JINFO = {}, JSEL = null, JRUNS = [], JRUN = null, JDATA = null, JWIN = 0, JX = null, JY = null, JTAB = "jobs";
+let JOBS = [], JINFO = {}, JSEL = null, JRUNS = [], JRUN = null, JTAB = "jobs";
 let SCRIPTS = [], SCRIPT_DESC = {};
 const UNITS = [["s", 1], ["min", 60], ["h", 3600], ["d", 86400]];
 const splitDur = s => { s = +s || 0; for (const [u, f] of [...UNITS].reverse()) if (s && s % f === 0) return [s / f, u]; return [s, "s"]; };
@@ -571,9 +574,394 @@ async function saveJob(id, start) {
   if (r) { $("#jedit").classList.add("hide"); await PAGES_RENDER.jobs.live(); selJob(r.id); }
 }
 
-/* results */
+/* results: an interval of a run, plots of formulas over its columns (time series, Allan deviation, histogram) */
+const AN_MAX = 300000;           // points asked for; longer intervals come as block means
+const AN_PRESETS = [[0, "Whole run"], [600, "Last 10 min"], [3600, "Last hour"], [21600, "Last 6 hours"], [86400, "Last day"], [604800, "Last week"], [-1, "Chosen interval"]];
+const AN_KINDS = [["time", "Time series"], ["adev", "Allan deviation"], ["hist", "Histogram"]];
+const AN = {meta:null, data:null, range:null, stack:[], preset:0, x:"time", traces:[], notes:[], seq:0, lastLive:0, lastFull:0, cols:[]};
+const anInfo = s => { const el = $("#an-info"); if (el) el.textContent = s; };
+function anRestore() {
+  let s = null; try { s = JSON.parse(localStorage.getItem("gw.an." + JSEL)); } catch (e) {}
+  AN.traces = s && Array.isArray(s.traces) ? s.traces.filter(t => t && typeof t.f === "string") : [];
+  AN.x = s && s.x || "time"; AN.preset = s && AN_PRESETS.some(p => p[0] === s.preset && p[0] >= 0) ? s.preset : 0;
+  AN.range = null; AN.stack = [];
+}
+function anSave() { try { localStorage.setItem("gw.an." + JSEL, JSON.stringify({traces:AN.traces, x:AN.x, preset:AN.preset})); } catch (e) {} }
+
+/* formulas: + - * / ^, parentheses, numbers, column names ([any name] for odd ones), functions */
+const PT = {A:3.9083e-3, B:-5.775e-7, C:-4.183e-12};
+function ptT(ratio) {            // IEC 60751 platinum resistance ratio R/R0 -> °C
+  if (!isFinite(ratio)) return NaN;
+  let t = (-PT.A + Math.sqrt(PT.A * PT.A - 4 * PT.B * (1 - ratio))) / (2 * PT.B);
+  if (ratio < 1) for (let k = 0; k < 6; k++) {
+    const f = 1 + PT.A * t + PT.B * t * t + PT.C * (t - 100) * t ** 3 - ratio, d = PT.A + 2 * PT.B * t + PT.C * (4 * t ** 3 - 300 * t * t);
+    t -= f / d; }
+  return t;
+}
+const AF_EW = {abs:Math.abs, sqrt:Math.sqrt, exp:Math.exp, ln:Math.log, log10:Math.log10, pow:Math.pow, min:Math.min, max:Math.max,
+  pt100:(r, r0 = 100) => ptT(r / r0), pt1000:r => ptT(r / 1000)};
+const nanMean = a => { if (typeof a === "number") return a; let s = 0, n = 0; for (const v of a) if (isFinite(v)) { s += v; n++; } return n ? s / n : NaN; };
+const AF_SER = {
+  mean: x => nanMean(x),
+  ppm: (x, ref) => ew((v, r) => (v / r - 1) * 1e6, [x, ref === undefined ? nanMean(x) : ref]),
+  ma: (x, n) => { if (typeof x === "number") return x; n = Math.max(1, Math.round(typeof n === "number" ? n : 10));
+    const o = new Float64Array(x.length); let s = 0, c = 0;
+    for (let i = 0; i < x.length; i++) { if (isFinite(x[i])) { s += x[i]; c++; } const j = i - n; if (j >= 0 && isFinite(x[j])) { s -= x[j]; c--; } o[i] = c ? s / c : NaN; }
+    return o; }
+};
+function ew(f, args) {
+  const arr = args.find(a => typeof a !== "number");
+  if (!arr) return f(...args);
+  const o = new Float64Array(arr.length), k = args.length, v = new Array(k);
+  for (let i = 0; i < o.length; i++) { for (let j = 0; j < k; j++) v[j] = typeof args[j] === "number" ? args[j] : args[j][i]; o[i] = f(...v); }
+  return o;
+}
+const anIdent = c => { let s = c.replace(/\W/g, "_"); return /^\d/.test(s) ? "_" + s : s; };
+function anParse(src) {
+  const toks = [], re = /\s*(?:(\d+\.?\d*(?:[eE][-+]?\d+)?|\.\d+(?:[eE][-+]?\d+)?)|([A-Za-z_]\w*)|\[([^\]]+)\]|(\S))/y;
+  let m; re.lastIndex = 0;
+  while (re.lastIndex < src.length && (m = re.exec(src))) {
+    if (m[1] !== undefined) toks.push(["n", +m[1]]); else if (m[2] !== undefined) toks.push(["id", m[2]]);
+    else if (m[3] !== undefined) toks.push(["col", m[3]]); else if (m[4] !== undefined) toks.push(["op", m[4]]);
+    if (!/\S/.test(src.slice(re.lastIndex))) break;
+  }
+  const byId = {}; for (const c of AN.cols) byId[anIdent(c)] = c;
+  let p = 0; const used = new Set();
+  const peek = () => toks[p], isOp = o => toks[p] && toks[p][0] === "op" && toks[p][1] === o;
+  const need = o => { if (!isOp(o)) throw new Error(`expected "${o}"${toks[p] ? ` before "${toks[p][1]}"` : " at the end"}`); p++; };
+  const expr = () => { let a = term(); while (isOp("+") || isOp("-")) { const o = toks[p++][1]; a = ["op", o, a, term()]; } return a; };
+  const term = () => { let a = unary(); while (isOp("*") || isOp("/")) { const o = toks[p++][1]; a = ["op", o, a, unary()]; } return a; };
+  const unary = () => { if (isOp("-")) { p++; return ["neg", unary()]; } if (isOp("+")) { p++; return unary(); } return power(); };
+  const power = () => { const a = atom(); if (isOp("^")) { p++; return ["op", "^", a, unary()]; } return a; };
+  const atom = () => {
+    const t = toks[p++];
+    if (!t) throw new Error("the formula ends too early");
+    if (t[0] === "n") return ["n", t[1]];
+    if (t[0] === "col") { if (!AN.cols.includes(t[1])) throw new Error(`no column "${t[1]}"`); used.add(t[1]); return ["v", t[1]]; }
+    if (t[0] === "op" && t[1] === "(") { const a = expr(); need(")"); return a; }
+    if (t[0] === "id") {
+      if (isOp("(")) {
+        if (!AF_EW[t[1]] && !AF_SER[t[1]]) throw new Error(`unknown function ${t[1]}()`);
+        p++; const args = [];
+        if (!isOp(")")) { args.push(expr()); while (isOp(",")) { p++; args.push(expr()); } }
+        need(")"); return ["f", t[1], args];
+      }
+      if (byId[t[1]] !== undefined) { used.add(byId[t[1]]); return ["v", byId[t[1]]]; }
+      if (t[1] === "t") return ["t"];
+      if (t[1] === "pi") return ["n", Math.PI];
+      throw new Error(`unknown name "${t[1]}" (columns: ${AN.cols.map(anIdent).join(", ") || "none"})`);
+    }
+    throw new Error(`unexpected "${t[1]}"`);
+  };
+  if (!toks.length) throw new Error("empty formula");
+  const ast = expr();
+  if (p < toks.length) throw new Error(`unexpected "${toks[p][1]}"`);
+  return {ast, used:[...used]};
+}
+function anEval(node, env) {
+  switch (node[0]) {
+    case "n": return node[1];
+    case "v": return env.cols[node[1]];
+    case "t": return env.trel;
+    case "neg": return ew(v => -v, [anEval(node[1], env)]);
+    case "op": { const a = anEval(node[2], env), b = anEval(node[3], env);
+      return ew({"+":(x, y) => x + y, "-":(x, y) => x - y, "*":(x, y) => x * y, "/":(x, y) => x / y, "^":Math.pow}[node[1]], [a, b]); }
+    case "f": { const args = node[2].map(a => anEval(a, env));
+      return AF_SER[node[1]] ? AF_SER[node[1]](...args) : ew(AF_EW[node[1]], args); }
+  }
+}
+
+/* data */
+async function anGet(cols, from, to) {
+  const q = new URLSearchParams({cols:cols.join(","), max:String(AN_MAX)});
+  if (from != null) q.set("from", String(from)); if (to != null) q.set("to", String(to));
+  const r = await fetch(`/api/jobs/${JSEL}/runs/${encodeURIComponent(JRUN)}/series?${q}`);
+  if (!r.ok) { let d = {}; try { d = await r.json(); } catch (e) {} throw new Error(d.error || `${r.status} ${r.statusText}`); }
+  const b = await r.arrayBuffer(), L = new DataView(b).getUint32(0, true);
+  const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(b, 4, L)));
+  const off = Math.ceil((4 + L) / 8) * 8, n = meta.n, arr = i => new Float64Array(b, off + i * n * 8, n);
+  return {meta, t:arr(0), cols:Object.fromEntries(cols.map((c, i) => [c, arr(i + 1)]))};
+}
+const anRunning = () => { const r = JRUNS.find(x => x.id === JRUN); return !!r && !r.ended; };
+function anWindow() {
+  if (AN.range) return AN.range;
+  if (AN.preset > 0) return [(anRunning() ? Date.now() / 1000 : (AN.meta && AN.meta.last) || Date.now() / 1000) - AN.preset, null];
+  return [null, null];
+}
+function anNeeded() {
+  const s = new Set();
+  for (const tr of AN.traces) { try { anParse(tr.f).used.forEach(c => s.add(c)); } catch (e) {} }
+  if (AN.x !== "time" && AN.cols.includes(AN.x)) s.add(AN.x);
+  return [...s];
+}
+async function anFetch() {
+  if (!JSEL || !JRUN) return;
+  const seq = ++AN.seq, cols = anNeeded(), [from, to] = anWindow();
+  anInfo("Loading…");
+  let d;
+  try { d = await anGet(cols, from, to); } catch (e) { if (seq === AN.seq) anInfo(e.message); return; }
+  if (seq !== AN.seq) return;
+  AN.data = d; AN.meta = d.meta; AN.lastLive = AN.lastFull = Date.now();
+  anDraw();
+}
+async function anLive() {         // a running run: new rows every few seconds
+  if (!AN.data || AN.range || !anRunning() || Date.now() - AN.lastLive < 5000) return;
+  AN.lastLive = Date.now();
+  if (AN.data.meta.k > 1) { if (Date.now() - AN.lastFull > 30000) await anFetch(); return; }
+  const cols = Object.keys(AN.data.cols), t = AN.data.t, seq = AN.seq;
+  let d; try { d = await anGet(cols, t.length ? t[t.length - 1] + 1e-6 : null, null); } catch (e) { return; }
+  if (seq !== AN.seq || !d.t.length) return;
+  const cat = (a, b) => { const o = new Float64Array(a.length + b.length); o.set(a); o.set(b, a.length); return o; };
+  let nt = cat(t, d.t), nc = Object.fromEntries(cols.map(c => [c, cat(AN.data.cols[c], d.cols[c])]));
+  const [from] = anWindow(); let i0 = 0;
+  if (from != null) while (i0 < nt.length && nt[i0] < from) i0++;
+  if (nt.length - i0 > AN_MAX) i0 = nt.length - AN_MAX;
+  if (i0) { nt = nt.slice(i0); for (const c of cols) nc[c] = nc[c].slice(i0); }
+  AN.data = {meta:{...d.meta, n:nt.length, k:1}, t:nt, cols:nc};
+  try { AN.notes = (await api(`/api/jobs/${JSEL}/runs/${encodeURIComponent(JRUN)}/notes`)).notes; drawNotes(); } catch (e) {}
+  anDraw();
+}
+
+/* interval controls */
+const dtl = t => { if (t == null || !isFinite(t)) return ""; const d = new Date(t * 1000); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 19); };
+function anPreset(v) {
+  if (v < 0) { if (!AN.range && AN.data && AN.data.t.length) AN.range = [AN.data.t[0], AN.data.t[AN.data.t.length - 1]]; anControls(); return; }
+  AN.stack = []; AN.range = null; AN.preset = v; anSave(); anFetch();
+}
+function anCustom() {
+  const f = fromDT($("#an-from").value), t = fromDT($("#an-to").value);
+  if (!f || !t || t <= f) { toast("Choose a start before the end", true); anControls(); return; }
+  anZoom([f, t]);
+}
+function anZoom(r) { AN.stack.push(AN.range ? AN.range.slice() : null); AN.range = r; anFetch(); }
+function anBack() { if (!AN.stack.length) return; AN.range = AN.stack.pop(); anFetch(); }
+function anControls() {
+  const t = AN.data ? AN.data.t : null, has = t && t.length;
+  $("#an-pre").value = String(AN.range ? -1 : AN.preset);
+  $("#an-from").value = dtl(AN.range ? AN.range[0] : has ? t[0] : null);
+  $("#an-to").value = dtl(AN.range ? AN.range[1] : has ? t[t.length - 1] : null);
+  $("#an-back").disabled = !AN.stack.length;
+  const xs = $("#an-x"), opts = ["time", ...AN.cols];
+  if (xs.dataset.cols !== opts.join("\u0001")) { xs.innerHTML = opts.map(c => `<option value="${esc(c)}">${c === "time" ? "Time" : esc(c)}</option>`).join(""); xs.dataset.cols = opts.join("\u0001"); }
+  xs.value = opts.includes(AN.x) ? AN.x : "time";
+  const m = AN.data && AN.data.meta;
+  $("#an-info").textContent = !m ? "" : !m.n ? "No readings in this interval" :
+    `${m.n.toLocaleString()} points${m.k > 1 ? `, each the mean of ${m.k} readings` : ""}${has && t.length > 1 ? ` · ${dur(t[t.length - 1] - t[0])}` : ""}`;
+}
+
+/* plots */
+function anPanels() {
+  const el = $("#an-plots"); if (!el) return;
+  el.innerHTML = AN.traces.map((tr, i) => `<div class="anp"><div class="bar">
+      <input class="mono" id="an-f-${i}" value="${esc(tr.f)}" list="an-cols" spellcheck="false" aria-label="Formula of plot ${i + 1}" style="flex:1;min-width:160px" onchange="anSetF(${i},this.value)" onkeydown="if(event.key==='Enter')this.blur()">
+      <select aria-label="Kind of plot ${i + 1}" onchange="anSetKind(${i},this.value)">${AN_KINDS.map(([k, t]) => `<option value="${k}" ${k === tr.kind ? "selected" : ""}>${t}</option>`).join("")}</select>
+      <button class="sm" onclick="anDel(${i})" aria-label="Remove plot ${i + 1}" title="Remove this plot">✕</button></div>
+      <div class="err" id="an-e-${i}"></div>
+      <div class="grid anstats" id="an-s-${i}"></div>
+      <div class="anc"><canvas id="an-c-${i}"></canvas><div class="ansel hide"></div></div></div>`).join("")
+    || '<div class="mut" style="margin:10px 0">No plots. Add one below.</div>';
+  $("#an-cols").innerHTML = AN.cols.map(c => `<option value="${esc(/^[A-Za-z_]\w*$/.test(c) ? c : `[${c}]`)}">`).join("");
+}
+function anSetF(i, f) {
+  const before = anNeeded().join("\u0001");
+  AN.traces[i].f = f.trim(); anSave();
+  const now = anNeeded();
+  if (AN.data && now.every(c => c in AN.data.cols)) anDraw(); else if (now.join("\u0001") !== before || !AN.data) anFetch(); else anDraw();
+}
+function anSetKind(i, k) { AN.traces[i].kind = k; anSave(); anDraw(); }
+function anDel(i) { AN.traces.splice(i, 1); anSave(); anPanels(); anDraw(); }
+function anAdd() {
+  const used = new Set(AN.traces.map(t => t.f)), c = AN.cols.find(c => !used.has(c)) || AN.cols[0] || "";
+  AN.traces.push({f:c && !/^[A-Za-z_]\w*$/.test(c) ? `[${c}]` : c, kind:"time"}); anSave(); anPanels(); anDraw();
+  const el = $(`#an-f-${AN.traces.length - 1}`); if (el) { el.focus(); el.select(); }
+}
+function anValues(tr) {           // the formula over the loaded interval
+  const d = AN.data, p = anParse(tr.f);
+  if (!p.used.every(c => c in d.cols)) return null;           // still loading
+  const t = d.t, trel = new Float64Array(t.length); for (let i = 0; i < t.length; i++) trel[i] = t[i] - t[0];
+  let y = anEval(p.ast, {cols:d.cols, trel});
+  if (typeof y === "number") y = new Float64Array(t.length).fill(y);
+  return y;
+}
+function anStats(xs, ys) {
+  let n = 0, s = 0, mn = Infinity, mx = -Infinity;
+  for (let i = 0; i < ys.length; i++) { const v = ys[i]; if (!isFinite(v)) continue; n++; s += v; if (v < mn) mn = v; if (v > mx) mx = v; }
+  const mean = n ? s / n : NaN; let ss = 0, sxy = 0, sxx = 0, xm = 0, c = 0;
+  if (xs) { for (let i = 0; i < ys.length; i++) if (isFinite(ys[i])) { xm += xs[i]; c++; } xm /= c || 1; }
+  for (let i = 0; i < ys.length; i++) { const v = ys[i]; if (!isFinite(v)) continue; ss += (v - mean) ** 2; if (xs) { sxy += (xs[i] - xm) * (v - mean); sxx += (xs[i] - xm) ** 2; } }
+  return {n, mean, sd:n > 1 ? Math.sqrt(ss / (n - 1)) : NaN, min:n ? mn : NaN, max:n ? mx : NaN, slope:sxx > 0 ? sxy / sxx : NaN};
+}
+const statBox = list => list.map(([k, v, raw]) => `<div class="stat"><span class="mut">${k}</span><b class="mono" style="font-size:15px">${raw ? v : fmt(v)}</b></div>`).join("");
+function medianStep(t) {
+  const s = []; const st = Math.max(1, Math.floor(t.length / 2000));
+  for (let i = st; i < t.length; i += st) s.push(t[i] - t[i - 1]);
+  s.sort((a, b) => a - b); return s.length ? s[s.length >> 1] : NaN;
+}
+function adevOf(y, dt) {           // overlapping Allan deviation of evenly spaced readings
+  const v = []; for (const x of y) if (isFinite(x)) v.push(x);
+  const N = v.length, out = []; if (N < 3 || !(dt > 0)) return out;
+  const m0 = v.reduce((a, b) => a + b, 0) / N, S = new Float64Array(N + 1);
+  for (let i = 0; i < N; i++) S[i + 1] = S[i] + v[i] - m0;
+  let last = 0;
+  for (let e = 0; ; e++) {
+    const m = Math.round(10 ** (e / 10)); if (m === last) continue; if (2 * m > N - 1) break; last = m;
+    const K = N - 2 * m + 1; let s = 0;
+    for (let j = 0; j < K; j++) { const d = S[j + 2 * m] - 2 * S[j + m] + S[j]; s += d * d; }
+    out.push([m * dt, Math.sqrt(s / (2 * K)) / m, K]);
+  }
+  return out;
+}
+function anDraw() {
+  if (!$("#an-plots")) return;
+  anControls();
+  if ($("#an-plots").children.length !== Math.max(1, AN.traces.length) || (AN.traces.length && !$("#an-c-0"))) anPanels();
+  const d = AN.data; if (!d) return;
+  const isTime = AN.x === "time", xs = isTime ? d.t : d.cols[AN.x];
+  AN.traces.forEach((tr, i) => {
+    const c = $(`#an-c-${i}`), e = $(`#an-e-${i}`), st = $(`#an-s-${i}`); if (!c) return;
+    let y; e.textContent = ""; e.className = "err";
+    try { y = anValues(tr); } catch (x) { e.textContent = x.message; st.innerHTML = ""; plot(c, [], [], {}); return; }
+    if (!y) return;
+    if (tr.kind === "adev") {
+      const dt = medianStep(d.t), a = adevOf(y, dt), s = anStats(null, y);
+      let gaps = 0; for (let k = 1; k < d.t.length; k++) if (d.t[k] - d.t[k - 1] > dt * 5) gaps++;
+      const lo = a.reduce((b, p) => !b || p[1] < b[1] ? p : b, null);
+      st.innerHTML = statBox([["Lowest σ", lo ? lo[1] : NaN], ["at τ", lo ? fmtS(lo[0]) : "–", 1], ["Lowest, ppm of mean", lo ? lo[1] / Math.abs(s.mean) * 1e6 : NaN],
+        ["τ0 (spacing)", fmtS(dt), 1], ["Points", s.n, 1]]);
+      if (gaps) { e.className = "mut"; e.textContent = `The interval has ${gaps} gap${gaps > 1 ? "s" : ""}; the Allan deviation treats the readings as evenly spaced.`; }
+      plot(c, a.map(p => p[0]), a.map(p => p[1]), {logx:true, logy:true, dots:true, xunit:"s"});
+    } else if (tr.kind === "hist") {
+      const s = anStats(null, y), B = 50, h = new Array(B).fill(0), w = (s.max - s.min) / B || 1;
+      for (const v of y) if (isFinite(v)) h[Math.min(B - 1, Math.floor((v - s.min) / w))]++;
+      st.innerHTML = statBox([["Mean", s.mean], ["Std dev", s.sd], ["Min", s.min], ["Max", s.max], ["Points", s.n, 1]]);
+      plot(c, h.map((_, k) => s.min + (k + .5) * w), h, {bars:w});
+    } else {
+      const s = anStats(isTime ? d.t : null, y), span = d.t.length > 1 ? d.t[d.t.length - 1] - d.t[0] : 0, perDay = span >= 86400;
+      st.innerHTML = statBox([["Last", y.length ? y[y.length - 1] : NaN], ["Mean", s.mean], ["Std dev", s.sd], ["Min", s.min], ["Max", s.max], ["Peak to peak", s.max - s.min],
+        ...(isTime ? [[perDay ? "Drift / day" : "Drift / hour", s.slope * (perDay ? 86400 : 3600)]] : []), ["Points", s.n, 1]]);
+      plot(c, xs || [], y, {time:isTime, notes:isTime ? AN.notes : [], dots:!isTime});
+    }
+  });
+}
+const fmtS = s => !isFinite(s) ? "–" : s < 1 ? `${+(s * 1000).toPrecision(3)} ms` : s < 120 ? `${+s.toPrecision(3)} s` : s < 7200 ? `${+(s / 60).toPrecision(3)} min` : s < 172800 ? `${+(s / 3600).toPrecision(3)} h` : `${+(s / 86400).toPrecision(3)} d`;
+
+/* one chart: lines (min/max per pixel column), dots, bars; linear or log axes; drag to choose an interval on time charts */
+function plot(c, xs, ys, o) {
+  const dpr = window.devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight;
+  c.width = W * dpr; c.height = H * dpr;
+  const g = c.getContext("2d"); g.scale(dpr, dpr); g.clearRect(0, 0, W, H);
+  const cs = getComputedStyle(document.documentElement), line = cs.getPropertyValue("--line"), sub = cs.getPropertyValue("--mut"), acc = cs.getPropertyValue("--acc");
+  g.font = "11px system-ui"; g.fillStyle = sub; g.strokeStyle = line; g.lineWidth = 1;
+  c._ax = null; c.classList.toggle("antime", !!o.time);
+  const fx = o.logx ? Math.log10 : v => v, fy = o.logy ? Math.log10 : v => v;
+  let x0 = Infinity, x1 = -Infinity, lo = Infinity, hi = -Infinity, n = 0;
+  for (let i = 0; i < ys.length; i++) { const x = fx(xs[i]), y = fy(ys[i]); if (!isFinite(x) || !isFinite(y)) continue; n++;
+    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < lo) lo = y; if (y > hi) hi = y; }
+  if (!n) { g.fillText("No data to show", 10, 20); return; }
+  if (o.bars) { x0 -= o.bars / 2; x1 += o.bars / 2; lo = 0; }
+  if (x1 - x0 <= 0) { x0 -= 1; x1 += 1; }
+  if (hi - lo < Math.abs(hi) * 1e-9 + 1e-15) { lo -= Math.abs(lo) * 1e-6 + 1e-9; hi += Math.abs(hi) * 1e-6 + 1e-9; }
+  if (o.logy) { lo = Math.floor(lo * 4) / 4 - .05; hi = Math.ceil(hi * 4) / 4 + .05; }
+  else { const pad = (hi - lo) * 0.08; if (!o.bars) lo -= pad; hi += pad; }
+  if (o.logx) { x0 -= .05; x1 += .05; }
+  const L = 74, R = 12, T = 8, B = 22;
+  const X = x => L + (x - x0) / (x1 - x0) * (W - L - R), Y = v => T + (hi - v) / (hi - lo) * (H - T - B);
+  // y grid
+  g.textAlign = "right";
+  const ylab = v => { if (o.logy) return Number.isInteger(v) ? (10 ** v).toExponential(0) : (10 ** v).toPrecision(2); const dd = Math.max(0, Math.min(9, 1 - Math.floor(Math.log10((hi - lo) / 4))));
+    const a = Math.abs(v); return a !== 0 && (a < 1e-4 || a >= 1e7) ? v.toExponential(3) : v.toFixed(dd); };
+  const yt = o.logy ? decades(lo, hi) : [0, 1, 2, 3, 4].map(k => lo + (hi - lo) * k / 4);
+  for (const v of yt) { const y = Y(v); g.beginPath(); g.moveTo(L, y + .5); g.lineTo(W - R, y + .5); g.stroke(); g.fillText(ylab(v), L - 6, y + 4); }
+  // x labels
+  g.textAlign = "center";
+  const span = x1 - x0, xl = x => o.time ? (span > 172800 ? new Date(x * 1000).toLocaleDateString([], {month:"short", day:"numeric"}) + " " : "")
+    + new Date(x * 1000).toLocaleTimeString([], {hour12:false, hour:"2-digit", minute:"2-digit", second:span < 1200 ? "2-digit" : undefined})
+    : o.logx ? (10 ** x < 1e4 ? +(10 ** x).toPrecision(3) : (10 ** x).toExponential(0)) + (o.xunit ? " " + o.xunit : "") : fmt(x);
+  const xt = o.logx ? decades(x0, x1) : [0, 1, 2, 3, 4].map(k => x0 + span * k / 4);
+  for (const x of xt) { if (o.logx) { g.beginPath(); g.moveTo(X(x) + .5, T); g.lineTo(X(x) + .5, H - B); g.stroke(); }
+    g.fillText(xl(x), Math.min(Math.max(X(x), L + 24), W - 34), H - 6); }
+  g.strokeStyle = acc; g.fillStyle = acc; g.lineWidth = 1.5;
+  if (o.bars) {
+    const bw = Math.max(1, X(x0 + o.bars) - X(x0) - 1);
+    for (let i = 0; i < ys.length; i++) if (ys[i] > 0) g.fillRect(X(xs[i]) - bw / 2, Y(ys[i]), bw, Y(0) - Y(ys[i]));
+  } else if (o.dots && n > 1 && !o.logx) {
+    const st = Math.max(1, Math.floor(n / 20000));
+    for (let i = 0; i < ys.length; i += st) if (isFinite(xs[i]) && isFinite(ys[i])) g.fillRect(X(xs[i]) - 1, Y(ys[i]) - 1, 2, 2);
+  } else {
+    // a gap much longer than the usual spacing (job stopped, gateway restarted) breaks the line
+    const gap = o.logx ? Infinity : medianStep(xs) * 5 || Infinity, cols = Math.max(1, Math.round(W - L - R));
+    if (n > cols * 3 && !o.logx) {
+      let cur = -1, mn = 0, mx = 0, px = -Infinity, prevY = null;
+      const flush = () => { if (cur < 0) return; const x = L + cur + .5;
+        if (prevY !== null) g.lineTo(x, Y(mn)); else g.moveTo(x, Y(mn));
+        g.lineTo(x, Y(mx)); prevY = mx; };
+      g.beginPath();
+      for (let i = 0; i < ys.length; i++) { const v = ys[i], x = xs[i]; if (!isFinite(v)) continue;
+        if (x - px > gap) { flush(); cur = -1; prevY = null; }
+        px = x; const col = Math.floor(X(x) - L);
+        if (col !== cur) { flush(); cur = col; mn = mx = v; } else { if (v < mn) mn = v; if (v > mx) mx = v; } }
+      flush(); g.stroke();
+    } else {
+      g.beginPath(); let px = -Infinity, on = false;
+      for (let i = 0; i < ys.length; i++) { const x = fx(xs[i]), y = fy(ys[i]); if (!isFinite(x) || !isFinite(y)) { on = false; continue; }
+        on && xs[i] - px < gap ? g.lineTo(X(x), Y(y)) : g.moveTo(X(x), Y(y)); px = xs[i]; on = true; }
+      g.stroke();
+      if (o.dots || n < 200) for (let i = 0; i < ys.length; i++) { const x = fx(xs[i]), y = fy(ys[i]); if (isFinite(x) && isFinite(y)) { g.beginPath(); g.arc(X(x), Y(y), 2.2, 0, 7); g.fill(); } }
+    }
+  }
+  if (o.time) {
+    // run notes: dashed line and text at their time
+    g.strokeStyle = sub; g.fillStyle = sub; g.setLineDash([4, 3]); g.lineWidth = 1; g.textAlign = "left";
+    for (const nt of o.notes || []) { if (nt.t < x0 || nt.t > x1) continue; const x = Math.round(X(nt.t)) + .5;
+      g.beginPath(); g.moveTo(x, T); g.lineTo(x, H - B); g.stroke(); g.fillText(nt.text.slice(0, 24), Math.min(x + 3, W - 60), T + 10); }
+    g.setLineDash([]);
+    c._ax = {L, R:W - R, x0, x1};
+  }
+}
+function decades(a, b) { const o = []; for (let k = Math.ceil(a); k <= Math.floor(b); k++) o.push(k);
+  if (o.length < 2) { const m = (a + b) / 2; return [a + (b - a) * .1, m, b - (b - a) * .1]; } return o; }
+function fmt(v) { if (v == null || !isFinite(v)) return "–"; const a = Math.abs(v);
+  return a !== 0 && (a < 1e-3 || a >= 1e6) ? v.toExponential(4) : (+v.toPrecision(7)).toString(); }
+// drag across a time chart to show that interval
+document.addEventListener("pointerdown", e => {
+  const c = e.target; if (!(c instanceof HTMLCanvasElement) || !c._ax || e.button !== 0) return;
+  const r = c.getBoundingClientRect(), sel = c.nextElementSibling, x0 = e.clientX - r.left;
+  if (x0 < c._ax.L || x0 > c._ax.R) return;
+  c.setPointerCapture(e.pointerId);
+  const clamp = x => Math.max(c._ax.L, Math.min(c._ax.R, x));
+  const move = ev => { const x = clamp(ev.clientX - r.left); sel.style.left = Math.min(x0, x) + "px"; sel.style.width = Math.abs(x - x0) + "px"; sel.classList.remove("hide"); };
+  const up = ev => {
+    c.removeEventListener("pointermove", move); c.removeEventListener("pointerup", up); c.removeEventListener("pointercancel", up); sel.classList.add("hide");
+    const x = clamp(ev.clientX - r.left); if (ev.type !== "pointerup" || Math.abs(x - x0) < 6 || !c._ax) return;
+    const a = c._ax, tt = px => a.x0 + (px - a.L) / (a.R - a.L) * (a.x1 - a.x0);
+    anZoom([tt(Math.min(x0, x)), tt(Math.max(x0, x))]);
+  };
+  c.addEventListener("pointermove", move); c.addEventListener("pointerup", up); c.addEventListener("pointercancel", up);
+});
+function anCsv() {
+  const d = AN.data; if (!d || !d.t.length) { toast("No data to download", true); return; }
+  const tr = AN.traces.filter(t => t.f), vals = tr.map(t => { try { return anValues(t); } catch (e) { return null; } });
+  const q = s => `"${String(s).replace(/"/g, '""')}"`, out = [["time", "local_time", ...tr.map(t => t.f)].map(q).join(",")];
+  for (let i = 0; i < d.t.length; i++) out.push([d.t[i].toFixed(3), dtl(d.t[i]).replace("T", " "), ...vals.map(v => v && isFinite(v[i]) ? v[i] : "")].join(","));
+  const j = JOBS.find(x => x.id === JSEL), name = `${(j ? j.name : "job").replace(/[^\w-]+/g, "_")}_${JRUN}_${dtl(d.t[0]).replace(/\D/g, "").slice(0, 12)}.csv`;
+  const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([out.join("\n") + "\n"], {type:"text/csv"})); a.download = name;
+  document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+const AN_HELP = `<b>Formulas</b> use the run's columns by name (a name with odd characters goes in brackets: <span class="mono">[my col]</span>),
+  numbers (<span class="mono">1e-3</span>), <span class="mono">+ - * / ^</span> and parentheses. Each plot shows its formula over the interval above.
+  <div class="tw" style="margin-top:6px"><table><tbody>
+  <tr><td class="mono">hp3456a - hp3456</td><td>difference between two readings taken at the same time</td></tr>
+  <tr><td class="mono">hp3456 / 0.1</td><td>current through a 0.1 Ω shunt, from its voltage</td></tr>
+  <tr><td class="mono">pt100(k2000)</td><td>°C from a Pt100's resistance (IEC 60751; <span class="mono">pt1000(r)</span>, or <span class="mono">pt100(r, r0)</span> for another R0)</td></tr>
+  <tr><td class="mono">ppm(hp3456)</td><td>deviation from the interval's mean in ppm; <span class="mono">ppm(x, 10)</span> from 10</td></tr>
+  <tr><td class="mono">ma(hp3456, 60)</td><td>moving average over 60 points</td></tr>
+  <tr><td class="mono">x - mean(x)</td><td><span class="mono">mean(x)</span> is the interval's mean; <span class="mono">t</span> is seconds since the interval's start</td></tr>
+  <tr><td class="mono">abs sqrt exp ln log10 pow min max</td><td>the usual functions, value by value</td></tr></tbody></table></div>
+  <div style="margin-top:6px"><b>Interval:</b> drag across a time series to zoom in; Back returns to the previous one. Long intervals come as means of a few consecutive readings
+  (shown next to the interval), which keeps the Allan deviation right from that averaging time up. Plots and formulas are remembered per job in this browser.</div>`;
+
 async function selJob(id) {
-  JSEL = id; JRUN = null; JDATA = null; JX = JY = null;
+  JSEL = id; JRUN = null; AN.data = null; anRestore();
   drawJobs();
   await loadRuns();
 }
@@ -583,49 +971,44 @@ async function loadRuns() {
   const j = JOBS.find(x => x.id === JSEL);
   if (!JRUN || !JRUNS.find(r => r.id === JRUN)) JRUN = (j && j.run && JRUNS.find(r => r.id === j.run)) ? j.run : (JRUNS[0] || {}).id || null;
   $("#jres").innerHTML = `<div class="bar" style="justify-content:space-between;align-items:flex-end"><h2 style="margin:0">${esc(j ? j.name : "")}: results</h2>
-    <div class="bar" style="align-items:flex-end"><label class="f">Run<select id="jrun" onchange="JRUN=this.value;JDATA=null;showRun()">${JRUNS.map(r => `<option value="${esc(r.id)}">${esc(r.started ? new Date(r.started*1000).toLocaleString([], {hour12:false}) : r.id)} · ${esc(r.status)} · ${kb(r.data_bytes)}</option>`).join("")}</select></label>
-    <label class="f">X axis<select id="jx" onchange="JX=this.value;drawRun()"></select></label><label class="f">Y axis<select id="jy" onchange="JY=this.value;drawRun()"></select></label>
-    <label class="f">Show<select id="jwin" onchange="JWIN=+this.value;drawRun()"><option value="0">whole run</option><option value="600">last 10 min</option><option value="3600">last hour</option><option value="21600">last 6 hours</option><option value="86400">last day</option></select></label></div></div>
+    <div class="bar" style="align-items:flex-end"><label class="f">Run<select id="jrun" onchange="JRUN=this.value;AN.range=null;AN.stack=[];AN.data=null;showRun()">${JRUNS.map(r => `<option value="${esc(r.id)}">${esc(r.started ? new Date(r.started*1000).toLocaleString([], {hour12:false}) : r.id)} · ${esc(r.status)} · ${kb(r.data_bytes)}</option>`).join("")}</select></label></div></div>
     <div id="jrunbody">${JRUNS.length ? "" : '<div class="mut" style="margin-top:8px">No runs yet.</div>'}</div>`;
-  if (JRUN) { $("#jrun").value = JRUN; $("#jwin").value = String(JWIN); await showRun(); }
+  if (JRUN) { $("#jrun").value = JRUN; await showRun(); }
 }
 async function showRun() {
   const r = JRUNS.find(x => x.id === JRUN); if (!r) return;
   let files = [];
   try { files = (await api(`/api/jobs/${JSEL}/runs/${JRUN}/files`)).files; } catch (e) {}
   const res = (r.resumes || []).map(x => `${when(x.t)} (${esc(x.why)})`).join(", ");
-  $("#jrunbody").innerHTML = `<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(110px,1fr));margin:10px 0" id="jstats"></div><canvas id="jchart"></canvas>
-    <div class="mut" style="margin-top:4px">${r.started ? `Started ${new Date(r.started*1000).toLocaleString([], {hour12:false})}` : ""}${r.ended ? ` · ended ${new Date(r.ended*1000).toLocaleString([], {hour12:false})}` : ""} · ${esc(r.status)}${r.reason ? ": " + esc(r.reason) : ""}${res ? ` · resumed ${res}` : ""}</div>
+  $("#jrunbody").innerHTML = `<div class="bar anbar" style="align-items:flex-end;margin:10px 0">
+      <label class="f">Show<select id="an-pre" onchange="anPreset(+this.value)">${AN_PRESETS.map(([v, t]) => `<option value="${v}">${t}</option>`).join("")}</select></label>
+      <label class="f">From<input type="datetime-local" step="1" id="an-from" onchange="anCustom()"></label>
+      <label class="f">To<input type="datetime-local" step="1" id="an-to" onchange="anCustom()"></label>
+      <button class="sm" id="an-back" onclick="anBack()" disabled title="The interval shown before">Back</button>
+      <label class="f">X axis<select id="an-x" onchange="AN.x=this.value;anSave();anFetch()"></select></label>
+      <span class="mut" id="an-info" aria-live="polite"></span></div>
+    <datalist id="an-cols"></datalist><div id="an-plots"></div>
+    <div class="bar" style="margin-top:8px"><button class="sm" onclick="anAdd()">Add plot</button><button class="sm" onclick="anCsv()">Download shown data (CSV)</button>
+      <button class="sm" onclick="$('#an-help').classList.toggle('hide')" aria-controls="an-help">Formula help</button></div>
+    <div class="card hide" id="an-help" style="margin-top:8px;background:var(--soft)">${AN_HELP}</div>
+    <div class="mut" style="margin-top:8px">${r.started ? `Started ${new Date(r.started*1000).toLocaleString([], {hour12:false})}` : ""}${r.ended ? ` · ended ${new Date(r.ended*1000).toLocaleString([], {hour12:false})}` : ""} · ${esc(r.status)}${r.reason ? ": " + esc(r.reason) : ""}${res ? ` · resumed ${res}` : ""}</div>
     <div class="bar" style="margin-top:8px">${files.map(f => `<a class="btn sm" style="font-size:12px;padding:2px 8px;text-decoration:none" href="/api/jobs/${JSEL}/runs/${encodeURIComponent(JRUN)}/file/${f.name.split("/").map(encodeURIComponent).join("/")}">${esc(f.name)} · ${kb(f.bytes)}</a>`).join("")}
     <button class="sm" onclick="showLog()">Output log</button><button class="sm danger" onclick="delRun()">Delete run</button></div>
     <div id="jnotes" style="margin-top:8px"></div>
     <div class="bar" style="margin-top:6px"><input id="jnote" placeholder="Note on this run, e.g. lead swapped" style="flex:1;min-width:160px" onkeydown="if(event.key==='Enter')addNote()"><button class="sm" onclick="addNote()">Add note</button></div>
     <pre class="log consolelog hide" id="jlog" style="margin-top:8px"></pre>`;
-  JDATA = null;
-  await liveRun();
+  AN.data = null; AN.seq++;
+  try { AN.notes = (await api(`/api/jobs/${JSEL}/runs/${encodeURIComponent(JRUN)}/notes`)).notes; } catch (e) { AN.notes = []; }
+  drawNotes();
+  let m; try { m = (await anGet([], 1e18, null)).meta; } catch (e) { anInfo(e.message); return; }
+  AN.meta = m; AN.cols = m.numeric;
+  if (!AN.traces.length && AN.cols.length) AN.traces = [{f:/^[A-Za-z_]\w*$/.test(AN.cols[0]) ? AN.cols[0] : `[${AN.cols[0]}]`, kind:"time"}];
+  anPanels();
+  await anFetch();
 }
 async function liveRun() {
-  if (!JSEL || !JRUN || !$("#jchart")) return;
-  const off = JDATA ? JDATA.offset : 0;
-  let d;
-  try { d = await api(`/api/jobs/${JSEL}/runs/${encodeURIComponent(JRUN)}/data?offset=${off}`); } catch (e) { return; }
-  if (!JDATA || !off) JDATA = {columns:d.columns, rows:d.rows, offset:d.offset};
-  else if (d.rows.length) { JDATA.rows = JDATA.rows.concat(d.rows).slice(-100000); JDATA.offset = d.offset; }
-  else JDATA.offset = d.offset;
-  JDATA.notes = d.notes || [];
-  drawNotes();
-  const cols = JDATA.columns;
-  if (cols.length && (!JX || !cols.includes(JX))) {
-    JX = cols.find(c => /^(time|timestamp|elapsed)/i.test(c)) || cols[0];
-    JY = cols.find(c => c !== JX && !/^(time|elapsed|local_time|reply)/i.test(c) && JDATA.rows.some(r => typeof r[cols.indexOf(c)] === "number")) || cols.find(c => c !== JX) || cols[0];
-  }
-  const opt = c => `<option>${esc(c)}</option>`;
-  if ($("#jx").dataset.cols !== cols.join("\u0001")) {
-    $("#jx").innerHTML = cols.map(opt).join(""); $("#jy").innerHTML = cols.map(opt).join("");
-    $("#jx").dataset.cols = cols.join("\u0001");
-  }
-  $("#jx").value = JX; $("#jy").value = JY;
-  drawRun();
+  if (!JSEL || !JRUN || !$("#an-plots")) return;
+  await anLive();
   const lg = $("#jlog");
   if (lg && !lg.classList.contains("hide")) showLog(true);
 }
@@ -637,73 +1020,20 @@ async function showLog(refresh) {
     el.textContent = d.log || "(empty)"; el.classList.remove("hide"); if (atEnd || !refresh) el.scrollTop = el.scrollHeight; } catch (e) {}
 }
 function drawNotes() {
-  const el = $("#jnotes"); if (!el || !JDATA) return;
-  el.innerHTML = JDATA.notes.length ? JDATA.notes.map(n => `<div class="mut" style="font-size:13px"><span class="mono">${esc(new Date(n.t*1000).toLocaleString([], {hour12:false}))}</span> · ${esc(n.text)}</div>`).join("") : "";
+  const el = $("#jnotes"); if (!el) return;
+  el.innerHTML = AN.notes.length ? AN.notes.map(n => `<div class="mut" style="font-size:13px"><span class="mono">${esc(new Date(n.t*1000).toLocaleString([], {hour12:false}))}</span> · ${esc(n.text)}</div>`).join("") : "";
 }
 async function addNote() {
   const inp = $("#jnote"), text = inp.value.trim(); if (!text) return;
   const r = await act(() => api(`/api/jobs/${JSEL}/runs/${encodeURIComponent(JRUN)}/note`, {text}), "Note added");
-  if (r) { inp.value = ""; JDATA.notes = r.notes; drawNotes(); drawRun(); }
+  if (r) { inp.value = ""; AN.notes = r.notes; drawNotes(); anDraw(); }
 }
 async function delRun() {
   if (!confirm("Delete this run and its data?")) return;
   if (await act(() => api(`/api/jobs/${JSEL}/runs/${encodeURIComponent(JRUN)}/delete`, {}), "Deleted")) { JRUN = null; await loadRuns(); }
 }
-function drawRun() {
-  const c = $("#jchart"); if (!c || !JDATA) return;
-  const xi = JDATA.columns.indexOf(JX), yi = JDATA.columns.indexOf(JY);
-  let pts = xi < 0 || yi < 0 ? [] : JDATA.rows.filter(r => typeof r[xi] === "number" && typeof r[yi] === "number").map(r => [r[xi], r[yi]]);
-  const isTime = pts.length > 0 && pts[0][0] > 1e9 && /time/i.test(JX);
-  if (isTime && JWIN) { const from = Date.now()/1000 - JWIN; pts = pts.filter(p => p[0] >= from); }
-  const vals = pts.map(p => p[1]), n = vals.length;
-  const mean = n ? vals.reduce((a,b) => a+b, 0)/n : null, sd = n > 1 ? Math.sqrt(vals.reduce((a,b) => a + (b-mean)**2, 0)/(n-1)) : null;
-  const mn = n ? Math.min(...vals) : null, mx = n ? Math.max(...vals) : null;
-  $("#jstats").innerHTML = [["Last", n ? vals[n-1] : null], ["Mean", mean], ["Std dev", sd], ["Min", mn], ["Max", mx], ["Points", n]]
-    .map(([k,v]) => `<div class="stat"><span class="mut">${k}</span><b class="mono" style="font-size:16px">${k === "Points" ? v : fmt(v)}</b></div>`).join("");
-  plot(c, pts, isTime, isTime ? JDATA.notes || [] : []);
-}
-function plot(c, pts, isTime, notes) {
-  const dpr = window.devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight;
-  c.width = W * dpr; c.height = H * dpr;
-  const g = c.getContext("2d"); g.scale(dpr, dpr); g.clearRect(0, 0, W, H);
-  const cs = getComputedStyle(document.documentElement), line = cs.getPropertyValue("--line"), sub = cs.getPropertyValue("--mut"), acc = cs.getPropertyValue("--acc");
-  g.font = "11px system-ui"; g.fillStyle = sub; g.strokeStyle = line; g.lineWidth = 1;
-  const n = pts.length;
-  if (!n) { g.fillText("No data to show", 10, 20); return; }
-  const L = 74, R = 12, T = 8, B = 22;
-  let x0 = Infinity, x1 = -Infinity, lo = Infinity, hi = -Infinity;
-  for (const [x, y] of pts) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < lo) lo = y; if (y > hi) hi = y; }
-  if (x1 - x0 <= 0) { x0 -= 1; x1 += 1; }
-  if (hi - lo < Math.abs(hi) * 1e-9 + 1e-15) { lo -= Math.abs(lo) * 1e-6 + 1e-9; hi += Math.abs(hi) * 1e-6 + 1e-9; }
-  const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
-  const X = x => L + (x - x0) / (x1 - x0) * (W - L - R), Y = v => T + (hi - v) / (hi - lo) * (H - T - B);
-  g.textAlign = "right";
-  const tick = v => { const d = Math.max(0, Math.min(9, 1 - Math.floor(Math.log10((hi - lo) / 4))));
-    const a = Math.abs(v); return a !== 0 && (a < 1e-4 || a >= 1e7) ? v.toExponential(3) : v.toFixed(d); };
-  for (let k = 0; k <= 4; k++) { const v = lo + (hi - lo) * k / 4, y = Y(v); g.beginPath(); g.moveTo(L, y + .5); g.lineTo(W - R, y + .5); g.stroke(); g.fillText(tick(v), L - 6, y + 4); }
-  g.textAlign = "center";
-  const span = x1 - x0;
-  for (let k = 0; k <= 4; k++) { const x = x0 + span * k / 4;
-    const lab = isTime ? (span > 172800 ? new Date(x*1000).toLocaleDateString([], {month:"short", day:"numeric"}) + " " : "") + new Date(x*1000).toLocaleTimeString([], {hour12:false, hour:"2-digit", minute:"2-digit", second: span < 1200 ? "2-digit" : undefined}) : fmt(x);
-    g.fillText(lab, Math.min(Math.max(X(x), L + 24), W - 34), H - 6); }
-  g.strokeStyle = acc; g.lineWidth = 1.5; g.beginPath();
-  const step = Math.max(1, Math.floor(n / (W * 2)));
-  // a gap much longer than the usual spacing (job stopped, gateway restarted) breaks the line
-  const dxs = []; for (let k = 1; k < n; k += Math.max(1, Math.floor(n / 500))) dxs.push(pts[k][0] - pts[k-1][0]);
-  dxs.sort((a, b) => a - b); const gap = dxs.length ? Math.max(dxs[Math.floor(dxs.length / 2)] * 5, 1e-12) : Infinity;
-  for (let k = 0; k < n; k += step) { const x = X(pts[k][0]), y = Y(pts[k][1]);
-    k && pts[k][0] - pts[k - step][0] < gap * step ? g.lineTo(x, y) : g.moveTo(x, y); }
-  g.stroke();
-  if (n < 200) { g.fillStyle = acc; for (const p of pts) { g.beginPath(); g.arc(X(p[0]), Y(p[1]), 2, 0, 7); g.fill(); } }
-  // run notes: dashed line and text at their time
-  g.strokeStyle = sub; g.fillStyle = sub; g.setLineDash([4, 3]); g.lineWidth = 1; g.textAlign = "left";
-  for (const nt of notes || []) { if (nt.t < x0 || nt.t > x1) continue; const x = Math.round(X(nt.t)) + .5;
-    g.beginPath(); g.moveTo(x, T); g.lineTo(x, H - B); g.stroke(); g.fillText(nt.text.slice(0, 24), Math.min(x + 3, W - 60), T + 10); }
-  g.setLineDash([]);
-}
-function fmt(v) { if (v == null || !isFinite(v)) return "–"; const a = Math.abs(v);
-  return a !== 0 && (a < 1e-3 || a >= 1e6) ? v.toExponential(4) : (+v.toPrecision(7)).toString(); }
-window.addEventListener("resize", () => CUR === "jobs" && drawRun());
+let AN_RS = 0;
+window.addEventListener("resize", () => { if (CUR !== "jobs") return; clearTimeout(AN_RS); AN_RS = setTimeout(anDraw, 150); });
 
 /* scripts */
 async function renderScripts() {

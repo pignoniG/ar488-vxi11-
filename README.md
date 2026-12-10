@@ -19,6 +19,7 @@ TCPIP::<pi-ip>::k2000::INSTR         # any instrument by an alias set on the web
 | `ar488_vxi11.py` | the gateway (AR488 serial driver + VXI-11 device handlers) |
 | `webui.py`, `web/index.html` | web interface on port 8080 (monitoring, settings, console, jobs) |
 | `jobs.py`, `jobrunner.py`, `gwjob.py` | jobs: scheduling and runs (in the gateway), the runner for scripts (own process, jobs virtualenv), helpers for scripts |
+| `series.py` | a run's numeric columns by time interval, for the results plots |
 | `scripts/` | built-in job scripts: DMM logger and simulated data (pymeasure procedures), multi-instrument logger (plain script) |
 | `vxi11_server/` | vendored [python-vxi11-server](https://github.com/coburnw/python-vxi11-server) @52ecfba, patched (see below) |
 | `ar488-vxi11.toml` | config → `/etc/ar488-vxi11.toml` (buses and per-bus options) |
@@ -29,6 +30,7 @@ TCPIP::<pi-ip>::k2000::INSTR         # any instrument by an alias set on the web
 | `tests/hw_tests.py` | tests against the bench instruments (parallel use, FIFO, locks, binary, speed) |
 | `tests/jobs_selftest.py` | jobs and their web API without hardware: runs, resume after restart, schedules, retries |
 | `tests/security_selftest.py` | login lockout, Host/Origin checks, login-only pages, address allowlist |
+| `tests/series_selftest.py` | the results plots' data: columns, intervals, block means, growing and rewritten files |
 | `tests/srq_selftest.py` | SRQ events with a simulated bus: interrupt channel, autopoll status byte, several links |
 | `docs/firmware.md` | AR488 firmware: the patches, build, flash, restore, adapter details |
 
@@ -131,7 +133,7 @@ a LAN without internet, and it also works on a phone.
 | Dashboard | one card per bus (adapter, port, firmware, speed, instruments with activity, queue, locks), clients, Pi health, recent events |
 | Instruments | every instrument seen on a bus or used, with identity, notes and **aliases**. *Scan buses* finds them (`++fndl`). *Identify* sends `*IDN?` or `ID?` (only on request, because older HP instruments don't understand `*IDN?`). *Connect* shows the VISA string and a PyVISA example. |
 | Console | send commands and queries by hand, plus serial poll, device clear, trigger and local. It uses the same queue and locks as every client. Escapes `\n \r \t \xHH`; ↑ recalls history. |
-| Jobs | measurements the gateway runs by itself: query loggers, scripts and pymeasure procedures, started by hand or on a schedule, continued after a reboot. Every run's results: chart (any column against any other), last, mean, std dev, min and max, downloads, output log. The *Scripts* tab lists the built-in scripts and holds your own. See [Jobs](#jobs). |
+| Jobs | measurements the gateway runs by itself: query loggers, scripts and pymeasure procedures, started by hand or on a schedule, continued after a reboot. Every run's results: plots of formulas over its columns (time series, Allan deviation, histogram) over any interval, with statistics, downloads, output log. The *Scripts* tab lists the built-in scripts and holds your own. See [Jobs](#jobs). |
 | Traffic | live trace of every operation on every instrument: client, data (first 160 bytes), duration, errors. Kept in memory, last 2000. |
 | Clients | connected VXI-11 clients, their instruments and locks. *Disconnect* frees a lock held by a crashed program. |
 | Settings | password; FIFO hold time and log level; per bus: pinned port, serial speed, no-EOI addresses and timeout, IFC on open; adapter actions (reopen, pulse IFC, store bus name in the adapter's EEPROM); RS-232 instruments: add, edit, delete, *Find settings*; list of USB serial ports and what uses them; settings backup and restore |
@@ -223,9 +225,33 @@ continues; after that the run is marked failed with the error.
 | `progress.json` | progress and status message, if the script reports them |
 | anything else | files the script writes in its working directory (the run folder) |
 
-The Jobs page charts any column against any other, and has download links for
-every file of the run. Jobs can also be created, started, stopped and followed
-from other programs: see [Web API](#web-api).
+The Jobs page has download links for every file of the run, and plots its
+results:
+
+- **Interval:** the whole run, the last 10 min to the last week, or any span
+  (From/To, or drag across a time series to zoom; *Back* returns to the
+  previous one). A running run's plots follow new readings. Long intervals come
+  as means of a few consecutive readings (shown next to the interval: the
+  8-day, 700 000-row ADR1399 run comes as 232 000 means of 3), which keeps the
+  Allan deviation right from that averaging time up; zoom in for every reading.
+- **Plots:** any number, each a formula over the run's columns shown as a
+  *time series* (with last, mean, std dev, min, max, peak to peak and drift per
+  hour or day), an *Allan deviation* (overlapping, about 10 averaging times per
+  decade, with the lowest σ also in ppm of the mean) or a *histogram*. The X axis
+  can be a column instead of time (sweeps).
+- **Formulas:** column names (`[odd name]` in brackets), numbers, `+ - * / ^`,
+  parentheses, and `abs sqrt exp ln log10 pow min max`, value by value;
+  `pt100(r)` / `pt1000(r)` / `pt100(r, r0)` for °C from a platinum sensor's
+  resistance (IEC 60751 Callendar–Van Dusen); `ppm(x)` (deviation from the
+  interval's mean in ppm) or `ppm(x, ref)`; `ma(x, n)` (moving average over n
+  points); `mean(x)`; `t` (seconds since the interval's start). For example
+  `hp3456a - hp3456` (two meters reading together), `hp3456 / 0.1` (current
+  through a 0.1 Ω shunt), `pt100(value)`.
+- **Download shown data (CSV):** time and every plot's formula over the interval.
+
+The plots and formulas are remembered per job in your browser. Jobs can also be
+created, started, stopped and followed from other programs: see
+[Web API](#web-api).
 
 **Writing a script.** A pymeasure procedure is the most convenient: its
 parameters become the job's form, and `emit("results", {...})` rows go into
@@ -360,6 +386,7 @@ job = gw.post(f"{api}/jobs/save", json={
 | `GET /api/jobs/<job>/runs` | `{"runs": [...]}`: the job's runs, newest first, as in `run.json` |
 | `GET /api/jobs/<job>/runs/<run>` | one run: `run.json` plus its `files` and `notes` |
 | `GET /api/jobs/<job>/runs/<run>/data?offset=N&tail=M` | `data.csv` as `{"columns", "rows", "offset", "size", "notes"}`; numbers as numbers, text as strings (columns `*_raw` and `reply` always text), empty cells `null`. `offset=0` gives the header and the last `tail` rows (default 20000, at most 200000); pass the returned `offset` next time to get only the rows added since |
+| `GET /api/jobs/<job>/runs/<run>/series?cols=a,b&from=T0&to=T1&max=N` | numeric columns between two times (Unix seconds, either may be left out) for plotting, as binary: a little-endian uint32 length of a JSON header (`columns`, `numeric` (the run's numeric columns), `n`, `k`, `rows`, `first`, `last`), the header, zero padding to a multiple of 8 bytes, then float64 little-endian arrays of `n` values: time, then each column (NaN for empty or non-numeric cells). With more than `max` rows (default 300000, at most 2000000) each value is the mean of `k` consecutive rows. Parsed runs stay in memory (the last 3), so later requests read only new rows |
 | `GET /api/jobs/<job>/runs/<run>/log` | `{"log": "..."}`: the end of `output.log` (last 64 kB) |
 | `GET /api/jobs/<job>/runs/<run>/files` | `{"files": [{"name", "bytes"}]}` |
 | `GET /api/jobs/<job>/runs/<run>/file/<name>` | download a file of the run, e.g. `data.csv` |
