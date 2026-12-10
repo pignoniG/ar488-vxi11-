@@ -29,6 +29,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
+import datasets
 import jobs
 import series
 
@@ -926,10 +927,12 @@ class Handler(BaseHTTPRequestHandler):
     def _need_login(self):
         return self._send(401, {"error": "Log in to see this", "login": True})
 
-    def _body(self):
+    def _body(self, raw=False):
         n = int(self.headers.get("Content-Length") or 0)
-        if n > MAX_BODY:
+        if n > (datasets.MAX_BYTES if raw else MAX_BODY):
             raise ValueError("request too large")
+        if raw:                                     # a file upload: the bytes as they are
+            return {"_raw": self.rfile.read(n) if n else b""}
         raw = self.rfile.read(n) if n else b"{}"
         return json.loads(raw or b"{}")
 
@@ -970,6 +973,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, effective_config())
             if u.path == "/api/ports":
                 return self._send(200, {"ports": list_ports()})
+            if u.path.startswith("/api/datasets"):
+                try:
+                    return self._datasets_get(u.path, q)
+                except (KeyError, FileNotFoundError):
+                    return self._send(404, {"error": "not found"})
+                except ValueError as e:
+                    return self._send(400, {"error": str(e)})
             if u.path.startswith(("/api/jobs", "/api/scripts")):
                 try:
                     return self._jobs_get(u.path, q)
@@ -993,7 +1003,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         u = urlparse(self.path)
         try:
-            body = self._body()
+            body = self._body(raw=u.path == "/api/datasets/upload")
         except (ValueError, json.JSONDecodeError) as e:
             return self._send(400, {"error": f"bad request: {e}"})
         p = u.path
@@ -1114,7 +1124,34 @@ class Handler(BaseHTTPRequestHandler):
             return {"ok": True, "notes": import_state(body)}
         if p.startswith(("/api/jobs", "/api/scripts")):
             return self._jobs_post(p, body, who)
+        if p == "/api/datasets/upload":
+            m = datasets.import_csv(parse_qs(urlparse(self.path).query).get("name", ["data"])[-1], body["_raw"])
+            log.info("data file %s imported by %s (%d rows)", m["name"], who, m["rows"])
+            return {"ok": True, "dataset": m}
+        m = re.fullmatch(r"/api/datasets/([0-9a-f]{8})/delete", p)
+        if m:
+            datasets.delete(m.group(1))
+            return {"ok": True}
         raise ValueError(f"unknown request {p}")
+
+    # imported data files
+    def _datasets_get(self, path, q):
+        if path == "/api/datasets":
+            return self._send(200, {"datasets": datasets.list_all()})
+        m = re.fullmatch(r"/api/datasets/([0-9a-f]{8})(?:/(series|data\.csv))?", path)
+        if not m:
+            return self._send(404, {"error": "not found"})
+        did, what = m.groups()
+        if what is None:
+            return self._send(200, datasets.meta(did))
+        p = os.path.join(datasets.path(did), "data.csv")
+        if what == "data.csv":
+            with open(p, "rb") as f:
+                return self._send(200, f.read(), "text/csv", {"Content-Disposition": f'attachment; filename="{did}.csv"'})
+        num = lambda k: float(q[k]) if q.get(k) not in (None, "") else None
+        cols = [c for c in q.get("cols", "").split(",") if c]
+        return self._send(200, series.series(p, cols, num("from"), num("to"), int(q.get("max") or 0)),
+                          "application/octet-stream")
 
     # jobs, runs and scripts
     RUN_RE = re.compile(r"/api/jobs/([0-9a-f]{8})/runs/([\w.-]+?)(?:/(data\.csv|data|series|log|files|file|notes)(?:/(.+))?)?")
@@ -1227,6 +1264,7 @@ def bind_gateway(gw, state, config_path):
     """Hook up the gateway module and state (also used by jobs without the web page)."""
     global GW, STATE, CONFIG_PATH
     GW, STATE, CONFIG_PATH = gw, state, config_path
+    datasets.init(state.dir)
 
 
 def start(gw, state, config_path, server_cfg, bind="0.0.0.0", port=8080):

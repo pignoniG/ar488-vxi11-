@@ -20,6 +20,7 @@ TCPIP::<pi-ip>::k2000::INSTR         # any instrument by an alias set on the web
 | `webui.py`, `web/index.html` | web interface on port 8080 (monitoring, settings, console, jobs) |
 | `jobs.py`, `jobrunner.py`, `gwjob.py` | jobs: scheduling and runs (in the gateway), the runner for scripts (own process, jobs virtualenv), helpers for scripts |
 | `series.py` | a run's numeric columns by time interval, for the results plots |
+| `datasets.py` | CSV files imported for the results view (other data) |
 | `scripts/` | built-in job scripts: DMM logger and simulated data (pymeasure procedures), multi-instrument logger (plain script) |
 | `vxi11_server/` | vendored [python-vxi11-server](https://github.com/coburnw/python-vxi11-server) @52ecfba, patched (see below) |
 | `ar488-vxi11.toml` | config → `/etc/ar488-vxi11.toml` (buses and per-bus options) |
@@ -249,10 +250,12 @@ results:
   table) shown as a
   *time series* (with last, mean, std dev, min, max, peak to peak and drift per
   hour or day), an *Allan deviation* (overlapping, about 10 averaging times per
-  decade, with the lowest σ also in ppm of the mean), a *spectrum* (amplitude
+  decade, with the lowest σ also in ppm of the mean), a *Hadamard deviation*
+  (the same, but blind to a steady drift), a *spectrum* (amplitude
   spectral density per √Hz by Welch's method: Hann window, 50 % overlap, linear
   trend removed per segment, never across a gap; with the white-noise floor) or
-  a *histogram*. The X axis
+  a *scatter + line fit* against an x formula (slope with its 1σ, r²,
+  residual σ: a temperature coefficient), or a *histogram*. The X axis
   can be a column instead of time (sweeps).
 - **Formulas:** column names (`[odd name]` in brackets), numbers, `+ - * / ^`,
   parentheses, and `abs sqrt exp ln log10 pow min max`, value by value;
@@ -261,7 +264,23 @@ results:
   interval's mean in ppm) or `ppm(x, ref)`; `ma(x, n)` (moving average over n
   points); `mean(x)`; `t` (seconds since the interval's start). For example
   `hp3456a - hp3456` (two meters reading together), `hp3456 / 0.1` (current
-  through a 0.1 Ω shunt), `pt100(value)`.
+  through a 0.1 Ω shunt), `pt100(value)`. `lag(x, s)` is x as it was s seconds
+  earlier (a thermal lag).
+- **Other data:** *Add data* brings in another job's readings (the runs at the
+  same time, or one run), a past run of this job, or an imported CSV file, under
+  a short name; formulas use it as `name.column`. It is lined up with the run by
+  time (interpolated at the run's readings, missing where it has no reading
+  within 5 of its spacings; the overlap is shown) or, for a past run or a file,
+  by start time, to compare two runs. A temperature coefficient: add the room
+  temperature job as `room`, then plot `ppm(hp3456)` as a scatter against
+  `pt100(room.value)`: the slope is in ppm/K.
+- **Imported CSV files:** a time column (found by name: time, timestamp,
+  date/datum, ...; else the first column; a date and a time column are
+  combined) of dates and times (ISO 8601, day/month/year, day.month.year; local
+  time unless they give a zone) or Unix times in s or ms, then the values.
+  `,` `;` or tab separated, decimal commas allowed, `#` comment lines skipped,
+  up to 64 MB. They are kept on the gateway (`<state>/datasets/`) for every
+  job's results; *Delete this file* in the Add data form removes one.
 - **Download shown data (CSV):** time and every plot's formula over the interval.
 
 The plots and formulas are remembered per job in your browser. Jobs can also be
@@ -402,6 +421,11 @@ job = gw.post(f"{api}/jobs/save", json={
 | `GET /api/jobs/<job>/runs/<run>` | one run: `run.json` plus its `files` and `notes` |
 | `GET /api/jobs/<job>/runs/<run>/data?offset=N&tail=M` | `data.csv` as `{"columns", "rows", "offset", "size", "notes"}`; numbers as numbers, text as strings (columns `*_raw` and `reply` always text), empty cells `null`. `offset=0` gives the header and the last `tail` rows (default 20000, at most 200000); pass the returned `offset` next time to get only the rows added since |
 | `GET /api/jobs/<job>/runs/<run>/series?cols=a,b&from=T0&to=T1&max=N` | numeric columns between two times (Unix seconds, either may be left out) for plotting, as binary: a little-endian uint32 length of a JSON header (`columns`, `numeric` (the run's numeric columns), `n`, `k`, `rows`, `first`, `last`), the header, zero padding to a multiple of 8 bytes, then float64 little-endian arrays of `n` values: time, then each column (NaN for empty or non-numeric cells). With more than `max` rows (default 300000, at most 2000000) each value is the mean of `k` consecutive rows. Parsed runs stay in memory (the last 3), so later requests read only new rows |
+| `GET /api/datasets` | imported CSV files: `{"datasets": [{"id", "name", "rows", "columns", "first", "last", ...}]}` |
+| `POST /api/datasets/upload?name=lab` | import a CSV file: the file as the request body (up to 64 MB); returns `{"dataset": {...}}` |
+| `GET /api/datasets/<id>/series?...` | like a run's `series` |
+| `GET /api/datasets/<id>/data.csv` | the file as stored (a `time` column of Unix times first) |
+| `POST /api/datasets/<id>/delete` | delete an imported file |
 | `GET /api/jobs/<job>/runs/<run>/log` | `{"log": "..."}`: the end of `output.log` (last 64 kB) |
 | `GET /api/jobs/<job>/runs/<run>/files` | `{"files": [{"name", "bytes"}]}` |
 | `GET /api/jobs/<job>/runs/<run>/file/<name>` | download a file of the run, e.g. `data.csv` |

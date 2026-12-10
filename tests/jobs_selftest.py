@@ -281,6 +281,31 @@ def main():
         check(r.get("_status") == 400, "note on a missing run is refused")
         check(job(c, qid)["exclusive"] is True and job(c, qid)["local_at_end"] is False, "instrument options default")
 
+        print("imported data files")
+        def upload(name, raw, client=c):
+            r = urllib.request.Request(f"{BASE}/api/datasets/upload?name={name}", data=raw, method="POST",
+                                       headers={"Content-Type": "text/csv", "Cookie": client.cookie})
+            try:
+                with urllib.request.urlopen(r, timeout=30) as resp:
+                    return json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                return {"_status": e.code, **json.loads(e.read() or b"{}")}
+        check(upload("x", b"time,v\n1796900000,1\n", Client()).get("_status") == 403, "importing needs a login")
+        r = upload("room", "Datum;Zeit;Temp\n10.12.2026;10:00:00;20,5\n10.12.2026;10:00:10;20,75\n".encode())
+        ds = r.get("dataset", {})
+        check(r.get("ok") and ds.get("rows") == 2 and ds.get("columns") == ["Temp"], f"import a European CSV: {r}")
+        check(any(x["id"] == ds.get("id") for x in c.req("/api/datasets")["datasets"]), "listed")
+        raw = c.req(f"/api/datasets/{ds.get('id')}/series?cols=Temp")
+        import struct
+        n = struct.unpack("<I", raw[:4])[0]
+        meta = json.loads(raw[4:4 + n])
+        off = (4 + n + 7) // 8 * 8
+        vals = struct.unpack("<4d", raw[off:off + 32])
+        check(meta["numeric"] == ["Temp"] and vals[2:] == (20.5, 20.75), f"series of a data file {vals}")
+        check(upload("bad", b"elapsed,v\n0,1\n1,2\n").get("_status") == 400, "elapsed seconds are refused")
+        check(c.req(f"/api/datasets/{ds.get('id')}/delete", {}).get("ok"), "delete a data file")
+        check(c.req(f"/api/datasets/{ds.get('id')}").get("_status") == 404, "gone")
+
         print("delete")
         c.req(f"/api/jobs/{pid}/delete", {})
         check(not os.path.exists(os.path.join(d, "jobs", pid)), "job directory removed")

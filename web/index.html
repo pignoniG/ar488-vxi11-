@@ -55,7 +55,9 @@ label.f{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--su
 .consolelog{max-height:60vh;overflow:auto;background:var(--soft);border-radius:var(--r);padding:8px 10px}
 .consolelog div{padding:2px 0;border-bottom:.5px solid var(--line)}
 canvas{width:100%;height:280px;display:block}
-.anp{margin-top:14px;padding-top:10px;border-top:.5px solid var(--line)}.anstats{grid-template-columns:repeat(auto-fit,minmax(104px,1fr));margin:8px 0;gap:8px}
+.anp{margin-top:14px;padding-top:10px;border-top:.5px solid var(--line)}.srcchip{display:inline-flex;gap:6px;align-items:center;border:1px solid var(--line);border-radius:6px;padding:2px 4px 2px 8px;font-size:13px}
+.ansrc{margin:4px 0 8px}
+.anstats{grid-template-columns:repeat(auto-fit,minmax(104px,1fr));margin:8px 0;gap:8px}
 .anc{position:relative}.anst{margin:8px 0}.anst td,.anst th{white-space:nowrap}.sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}.ansel{position:absolute;top:8px;bottom:22px;background:var(--accbg);opacity:.55;pointer-events:none;border-left:1px solid var(--acc);border-right:1px solid var(--acc)}
 canvas.antime{cursor:crosshair;touch-action:pan-y}
 .hide{display:none!important}
@@ -580,16 +582,19 @@ async function saveJob(id, start) {
 /* results: an interval of a run, plots of formulas over its columns (time series, Allan deviation, spectrum, histogram) */
 const AN_MAX = 300000;           // points asked for; longer intervals come as block means
 const AN_PRESETS = [[0, "Whole run"], [600, "Last 10 min"], [3600, "Last hour"], [21600, "Last 6 hours"], [86400, "Last day"], [604800, "Last week"], [-1, "Chosen interval"]];
-const AN_KINDS = [["time", "Time series"], ["adev", "Allan deviation"], ["asd", "Spectrum (ASD)"], ["hist", "Histogram"]];
-const AN = {meta:null, data:null, range:null, stack:[], preset:0, x:"time", traces:[], notes:[], seq:0, lastLive:0, lastFull:0, cols:[]};
+const AN_KINDS = [["time", "Time series"], ["adev", "Allan deviation"], ["hdev", "Hadamard deviation"], ["asd", "Spectrum (ASD)"], ["xy", "Scatter + line fit"], ["hist", "Histogram"]];
+const AN = {meta:null, data:null, range:null, stack:[], preset:0, x:"time", traces:[], notes:[], seq:0, lastLive:0, lastFull:0, cols:[],
+  sources:[], srcCols:{}, srcRuns:{}, cover:{}};
+let DATASETS = [];
 const anInfo = s => { const el = $("#an-info"); if (el) el.textContent = s; };
 function anRestore() {
   let s = null; try { s = JSON.parse(localStorage.getItem("gw.an." + JSEL)); } catch (e) {}
   AN.traces = s && Array.isArray(s.traces) ? s.traces.filter(t => t && typeof t.f === "string") : [];
   AN.x = s && s.x || "time"; AN.preset = s && AN_PRESETS.some(p => p[0] === s.preset && p[0] >= 0) ? s.preset : 0;
+  AN.sources = s && Array.isArray(s.sources) ? s.sources.filter(x => x && x.name && x.src) : []; AN.srcCols = {}; AN.srcRuns = {}; AN.cover = {};
   AN.range = null; AN.stack = [];
 }
-function anSave() { try { localStorage.setItem("gw.an." + JSEL, JSON.stringify({traces:AN.traces, x:AN.x, preset:AN.preset})); } catch (e) {} }
+function anSave() { try { localStorage.setItem("gw.an." + JSEL, JSON.stringify({traces:AN.traces, x:AN.x, preset:AN.preset, sources:AN.sources})); } catch (e) {} }
 
 /* formulas: + - * / ^, parentheses, numbers, column names ([any name] for odd ones), functions */
 const PT = {A:3.9083e-3, B:-5.775e-7, C:-4.183e-12};
@@ -610,7 +615,8 @@ const AF_SER = {
   ma: (x, n) => { if (typeof x === "number") return x; n = Math.max(1, Math.round(typeof n === "number" ? n : 10));
     const o = new Float64Array(x.length); let s = 0, c = 0;
     for (let i = 0; i < x.length; i++) { if (isFinite(x[i])) { s += x[i]; c++; } const j = i - n; if (j >= 0 && isFinite(x[j])) { s -= x[j]; c--; } o[i] = c ? s / c : NaN; }
-    return o; }
+    return o; },
+  lag: x => x                       // evaluated in anEval, which has the times
 };
 function ew(f, args) {
   const arr = args.find(a => typeof a !== "number");
@@ -649,10 +655,18 @@ function anParse(src) {
         if (!isOp(")")) { args.push(expr()); while (isOp(",")) { p++; args.push(expr()); } }
         need(")"); return ["f", t[1], args];
       }
+      const src = AN.sources.find(x => x.name === t[1]);
+      if (src && isOp(".")) {                     // another job's run or a data file: name.column or name[odd column]
+        p++; const c = toks[p++];
+        if (!c || (c[0] !== "id" && c[0] !== "col")) throw new Error(`expected a column of ${src.name} after "${src.name}."`);
+        const known = AN.srcCols[src.name], col = c[0] === "col" ? c[1] : (known || []).find(x => anIdent(x) === c[1]) || c[1];
+        if (known && !known.includes(col)) throw new Error(`${src.name} has no column "${col}" (${known.map(anIdent).join(", ") || "none"})`);
+        const k = anSrcKey(src.name, col); used.add(k); return ["v", k];
+      }
       if (byId[t[1]] !== undefined) { used.add(byId[t[1]]); return ["v", byId[t[1]]]; }
       if (t[1] === "t") return ["t"];
       if (t[1] === "pi") return ["n", Math.PI];
-      throw new Error(`unknown name "${t[1]}" (columns: ${AN.cols.map(anIdent).join(", ") || "none"})`);
+      throw new Error(`unknown name "${t[1]}" (columns: ${AN.cols.map(anIdent).join(", ") || "none"}${AN.sources.length ? `; other data: ${AN.sources.map(x => x.name + ".…").join(", ")}` : ""})`);
     }
     throw new Error(`unexpected "${t[1]}"`);
   };
@@ -670,21 +684,79 @@ function anEval(node, env) {
     case "op": { const a = anEval(node[2], env), b = anEval(node[3], env);
       return ew({"+":(x, y) => x + y, "-":(x, y) => x - y, "*":(x, y) => x * y, "/":(x, y) => x / y, "^":Math.pow}[node[1]], [a, b]); }
     case "f": { const args = node[2].map(a => anEval(a, env));
+      if (node[1] === "lag") { const [x, sh = 0] = args; if (typeof x === "number") return x;
+        return anInterp(env.t, x, env.t.map(v => v - sh), medianStep(env.t) * 5); }
       return AF_SER[node[1]] ? AF_SER[node[1]](...args) : ew(AF_EW[node[1]], args); }
   }
 }
 
 /* data */
-async function anGet(cols, from, to) {
+const anGet = (cols, from, to) => anGetAt(`/api/jobs/${JSEL}/runs/${encodeURIComponent(JRUN)}`, cols, from, to);
+async function anGetAt(base, cols, from, to) {
   const q = new URLSearchParams({cols:cols.join(","), max:String(AN_MAX)});
   if (from != null) q.set("from", String(from)); if (to != null) q.set("to", String(to));
-  const r = await fetch(`/api/jobs/${JSEL}/runs/${encodeURIComponent(JRUN)}/series?${q}`);
+  const r = await fetch(`${base}/series?${q}`);
   if (!r.ok) { let d = {}; try { d = await r.json(); } catch (e) {} throw new Error(d.error || `${r.status} ${r.statusText}`); }
   const b = await r.arrayBuffer(), L = new DataView(b).getUint32(0, true);
   const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(b, 4, L)));
   const off = Math.ceil((4 + L) / 8) * 8, n = meta.n, arr = i => new Float64Array(b, off + i * n * 8, n);
   return {meta, t:arr(0), cols:Object.fromEntries(cols.map((c, i) => [c, arr(i + 1)]))};
 }
+/* other data: another job's runs, or an imported data file, lined up with this run by time (or by run start) */
+const anSrcKey = (n, c) => n + "\u0001" + c;
+function anInterp(ts, ys, td, maxGap) {     // ys at ts (increasing) -> values at td; NaN outside, or across a gap
+  const o = new Float64Array(td.length); let j = 0;
+  for (let i = 0; i < td.length; i++) { const x = td[i];
+    while (j < ts.length - 2 && ts[j + 1] <= x) j++;
+    const a = ts[j], b = ts[j + 1];
+    if (!(ts.length > 1) || x < a || x > b || b - a > maxGap) { o[i] = ts.length && Math.abs(x - ts[ts.length === 1 ? 0 : j]) < 1e-9 ? ys[j] : NaN; continue; }
+    o[i] = b > a ? ys[j] + (ys[j + 1] - ys[j]) * (x - a) / (b - a) : ys[j]; }
+  return o;
+}
+async function anSrcRuns(s, fresh) {        // a job source's runs, newest first
+  const jid = s.src.slice(4), c = AN.srcRuns[jid];
+  if (c && !fresh && Date.now() - c.at < 60000) return c.runs;
+  const runs = (await api(`/api/jobs/${jid}/runs`)).runs; AN.srcRuns[jid] = {at:Date.now(), runs}; return runs;
+}
+async function anSrcInit(s) {               // the columns that can be used from a source
+  try {
+    let base;
+    if (s.src.startsWith("data:")) base = `/api/datasets/${s.src.slice(5)}`;
+    else { const runs = await anSrcRuns(s), r = s.run === "auto" ? runs[0] : runs.find(x => x.id === s.run);
+      if (!r) throw new Error("no runs"); base = `/api/jobs/${s.src.slice(4)}/runs/${encodeURIComponent(r.id)}`; }
+    AN.srcCols[s.name] = (await anGetAt(base, [], 1e18, null)).meta.numeric;
+  } catch (e) { AN.srcCols[s.name] = []; s.err = e.message; }
+}
+async function anJoin(d, keys) {            // fetch the sources' columns over this interval, interpolate onto d.t
+  const by = {}; for (const k of keys) { const [n, c] = k.split("\u0001"); (by[n] = by[n] || []).push(c); }
+  const t0 = d.t[0], t1 = d.t[d.t.length - 1], main = JRUNS.find(x => x.id === JRUN), mainStart = main && main.started || t0;
+  const margin = Math.max(300, (t1 - t0) * 0.01);
+  for (const [n, cols] of Object.entries(by)) {
+    const s = AN.sources.find(x => x.name === n), nan = () => cols.forEach(c => d.cols[anSrcKey(n, c)] = new Float64Array(d.t.length).fill(NaN));
+    if (!s || !d.t.length) { nan(); continue; }
+    const pieces = [];
+    try {
+      if (s.src.startsWith("data:")) {
+        const m = DATASETS.find(x => x.id === s.src.slice(5));
+        pieces.push({base:`/api/datasets/${s.src.slice(5)}`, off:s.align === "start" && m ? mainStart - m.first : 0});
+      } else {
+        const runs = await anSrcRuns(s), now = Date.now() / 1000;
+        if (s.run === "auto") for (const r of runs.slice().reverse()) { if (r.started <= t1 + margin && (r.ended || r.last_seen || now) >= t0 - margin) pieces.push({base:`/api/jobs/${s.src.slice(4)}/runs/${encodeURIComponent(r.id)}`, off:0}); }
+        else { const r = runs.find(x => x.id === s.run); if (r) pieces.push({base:`/api/jobs/${s.src.slice(4)}/runs/${encodeURIComponent(r.id)}`, off:s.align === "start" ? mainStart - r.started : 0}); }
+      }
+      const parts = [];
+      for (const pc of pieces) { try { parts.push({g:await anGetAt(pc.base, cols, t0 - pc.off - margin, t1 - pc.off + margin), off:pc.off}); } catch (e) {} }
+      const n2 = parts.reduce((a, p) => a + p.g.t.length, 0), T = new Float64Array(n2), Ys = cols.map(() => new Float64Array(n2));
+      let o = 0; for (const {g, off} of parts) { for (let i = 0; i < g.t.length; i++) T[o + i] = g.t[i] + off; cols.forEach((c, k) => Ys[k].set(g.cols[c], o)); o += g.t.length; }
+      const gap = medianStep(T) * 5 || Infinity;
+      cols.forEach((c, k) => { d.cols[anSrcKey(n, c)] = anInterp(T, Ys[k], d.t, gap); });
+      const y0 = d.cols[anSrcKey(n, cols[0])]; let ok = 0; for (const v of y0) if (isFinite(v)) ok++;
+      AN.cover[n] = d.t.length ? ok / d.t.length : 0;
+    } catch (e) { nan(); AN.cover[n] = 0; }
+  }
+  anSrcDraw();
+}
+const anUsesSources = () => anNeeded().some(k => k.includes("\u0001"));
 const anRunning = () => { const r = JRUNS.find(x => x.id === JRUN); return !!r && !r.ended; };
 function anWindow() {
   if (AN.range) return AN.range;
@@ -695,16 +767,17 @@ const anParts = f => f.split(";").map(x => x.trim()).filter(Boolean);
 const anColor = k => k ? `var(--c${k % 5})` : "var(--acc)";
 function anNeeded() {
   const s = new Set();
-  for (const tr of AN.traces) for (const f of anParts(tr.f)) { try { anParse(f).used.forEach(c => s.add(c)); } catch (e) {} }
+  for (const tr of AN.traces) for (const f of [...anParts(tr.f), ...(tr.kind === "xy" && tr.x ? [tr.x] : [])]) { try { anParse(f).used.forEach(c => s.add(c)); } catch (e) {} }
   if (AN.x !== "time" && AN.cols.includes(AN.x)) s.add(AN.x);
   return [...s];
 }
 async function anFetch() {
   if (!JSEL || !JRUN) return;
-  const seq = ++AN.seq, cols = anNeeded(), [from, to] = anWindow();
+  const seq = ++AN.seq, cols = anNeeded(), [from, to] = anWindow(), ext = cols.filter(c => c.includes("\u0001"));
   anInfo("Loading…");
   let d;
-  try { d = await anGet(cols, from, to); } catch (e) { if (seq === AN.seq) anInfo(e.message); return; }
+  try { d = await anGet(cols.filter(c => !c.includes("\u0001")), from, to); if (ext.length) await anJoin(d, ext); }
+  catch (e) { if (seq === AN.seq) anInfo(e.message); return; }
   if (seq !== AN.seq) return;
   AN.data = d; AN.meta = d.meta; AN.lastLive = AN.lastFull = Date.now();
   anDraw();
@@ -712,7 +785,7 @@ async function anFetch() {
 async function anLive() {         // a running run: new rows every few seconds
   if (!AN.data || AN.range || !anRunning() || Date.now() - AN.lastLive < 5000) return;
   AN.lastLive = Date.now();
-  if (AN.data.meta.k > 1) { if (Date.now() - AN.lastFull > 30000) await anFetch(); return; }
+  if (AN.data.meta.k > 1 || anUsesSources()) { if (Date.now() - AN.lastFull > 30000) await anFetch(); return; }
   const cols = Object.keys(AN.data.cols), t = AN.data.t, seq = AN.seq;
   let d; try { d = await anGet(cols, t.length ? t[t.length - 1] + 1e-6 : null, null); } catch (e) { return; }
   if (seq !== AN.seq || !d.t.length) return;
@@ -759,13 +832,15 @@ function anPanels() {
   const el = $("#an-plots"); if (!el) return;
   el.innerHTML = AN.traces.map((tr, i) => `<div class="anp"><div class="bar">
       <input class="mono" id="an-f-${i}" value="${esc(tr.f)}" list="an-cols" spellcheck="false" aria-label="Formula of plot ${i + 1}" style="flex:1;min-width:160px" onchange="anSetF(${i},this.value)" onkeydown="if(event.key==='Enter')this.blur()">
+      ${tr.kind === "xy" ? `<span class="mut">against</span><input class="mono" id="an-xf-${i}" value="${esc(tr.x || "")}" placeholder="x formula, e.g. pt100(room.k2000)" list="an-cols" spellcheck="false" aria-label="X formula of plot ${i + 1}" style="flex:1;min-width:140px" onchange="anSetX(${i},this.value)" onkeydown="if(event.key==='Enter')this.blur()">` : ""}
       <select aria-label="Kind of plot ${i + 1}" onchange="anSetKind(${i},this.value)">${AN_KINDS.map(([k, t]) => `<option value="${k}" ${k === tr.kind ? "selected" : ""}>${t}</option>`).join("")}</select>
       <button class="sm" onclick="anDel(${i})" aria-label="Remove plot ${i + 1}" title="Remove this plot">✕</button></div>
       <div class="err" id="an-e-${i}"></div>
       <div class="grid anstats" id="an-s-${i}"></div>
       <div class="anc"><canvas id="an-c-${i}"></canvas><div class="ansel hide"></div></div></div>`).join("")
     || '<div class="mut" style="margin:10px 0">No plots. Add one below.</div>';
-  $("#an-cols").innerHTML = AN.cols.map(c => `<option value="${esc(/^[A-Za-z_]\w*$/.test(c) ? c : `[${c}]`)}">`).join("");
+  const ref = c => /^[A-Za-z_]\w*$/.test(c) ? c : `[${c}]`;
+  $("#an-cols").innerHTML = [...AN.cols.map(ref), ...AN.sources.flatMap(s => (AN.srcCols[s.name] || []).map(c => `${s.name}.${ref(c)}`))].map(c => `<option value="${esc(c)}">`).join("");
 }
 function anSetF(i, f) {
   const before = anNeeded().join("\u0001");
@@ -773,7 +848,9 @@ function anSetF(i, f) {
   const now = anNeeded();
   if (AN.data && now.every(c => c in AN.data.cols)) anDraw(); else if (now.join("\u0001") !== before || !AN.data) anFetch(); else anDraw();
 }
-function anSetKind(i, k) { AN.traces[i].kind = k; anSave(); anDraw(); }
+function anSetKind(i, k) { const was = AN.traces[i].kind; AN.traces[i].kind = k; anSave(); if ((was === "xy") !== (k === "xy")) anPanels(); anRefresh(); }
+function anSetX(i, f) { AN.traces[i].x = f.trim(); anSave(); anRefresh(); }
+function anRefresh() { const need = anNeeded(); if (AN.data && need.every(c => c in AN.data.cols)) anDraw(); else anFetch(); }
 function anDel(i) { AN.traces.splice(i, 1); anSave(); anPanels(); anDraw(); }
 function anAdd() {
   const used = new Set(AN.traces.map(t => t.f)), c = AN.cols.find(c => !used.has(c)) || AN.cols[0] || "";
@@ -787,11 +864,27 @@ function anValues(tr) {           // each of the plot's formulas (separated by ;
   for (const [k, f] of parts.entries()) {
     let p; try { p = anParse(f); } catch (e) { throw new Error(parts.length > 1 ? `${f}: ${e.message}` : e.message); }
     if (!p.used.every(c => c in d.cols)) return null;           // still loading
-    let y = anEval(p.ast, {cols:d.cols, trel});
+    let y = anEval(p.ast, {cols:d.cols, trel, t});
     if (typeof y === "number") y = new Float64Array(t.length).fill(y);
     out.push({f, y});
   }
   return out;
+}
+function anValue(f) {              // one formula (a scatter plot's x)
+  const d = AN.data, p = anParse(f); if (!p.used.every(c => c in d.cols)) return null;
+  const t = d.t, trel = new Float64Array(t.length); for (let i = 0; i < t.length; i++) trel[i] = t[i] - t[0];
+  let y = anEval(p.ast, {cols:d.cols, trel, t}); if (typeof y === "number") y = new Float64Array(t.length).fill(y);
+  return y;
+}
+function lineFit(x, y) {
+  let n = 0, xm = 0, ym = 0;
+  for (let i = 0; i < y.length; i++) if (isFinite(x[i]) && isFinite(y[i])) { n++; xm += x[i]; ym += y[i]; }
+  if (n < 3) return {n};
+  xm /= n; ym /= n; let sxx = 0, sxy = 0, syy = 0;
+  for (let i = 0; i < y.length; i++) if (isFinite(x[i]) && isFinite(y[i])) { const a = x[i] - xm, b = y[i] - ym; sxx += a * a; sxy += a * b; syy += b * b; }
+  const b = sxy / sxx, a = ym - b * xm; let rr = 0;
+  for (let i = 0; i < y.length; i++) if (isFinite(x[i]) && isFinite(y[i])) rr += (y[i] - a - b * x[i]) ** 2;
+  return {n, a, b, ym, r2:sxx > 0 && syy > 0 ? sxy * sxy / (sxx * syy) : NaN, rs:Math.sqrt(rr / (n - 2)), sb:Math.sqrt(rr / (n - 2) / sxx)};
 }
 function anStats(xs, ys) {
   let n = 0, s = 0, mn = Infinity, mx = -Infinity;
@@ -873,6 +966,20 @@ function asdOf(t, y, dt) {         // Welch: Hann window, 50 % overlap, linear t
   for (let k = 1; k <= L / 2; k++) { const p = acc[k] / K / (fs * sw) * (k === L / 2 ? 1 : 2); f.push(k * fs / L); a.push(Math.sqrt(p)); }
   return {f, a, K, df:fs / L, dt, stretches:runs.length, skipped:longest < L ? 0 : grids.filter(g => g.length < L).length, used};
 }
+function hdevOf(y, dt) {           // overlapping Hadamard deviation: insensitive to a linear drift
+  const v = []; for (const x of y) if (isFinite(x)) v.push(x);
+  const N = v.length, out = []; if (N < 4 || !(dt > 0)) return out;
+  const m0 = v.reduce((a, b) => a + b, 0) / N, S = new Float64Array(N + 1);
+  for (let i = 0; i < N; i++) S[i + 1] = S[i] + v[i] - m0;
+  let last = 0;
+  for (let e = 0; ; e++) {
+    const m = Math.round(10 ** (e / 10)); if (m === last) continue; if (3 * m > N - 1) break; last = m;
+    const K = N - 3 * m + 1; let s = 0;
+    for (let j = 0; j < K; j++) { const d = S[j + 3 * m] - 3 * S[j + 2 * m] + 3 * S[j + m] - S[j]; s += d * d; }
+    out.push([m * dt, Math.sqrt(s / (6 * K)) / m, K]);
+  }
+  return out;
+}
 function anDraw() {
   if (!$("#an-plots")) return;
   anControls();
@@ -884,15 +991,24 @@ function anDraw() {
     let ser; e.textContent = ""; e.className = "err";
     try { ser = anValues(tr); } catch (x) { e.textContent = x.message; st.innerHTML = ""; plot(c, [], {}); return; }
     if (!ser) return;
-    if (tr.kind === "adev") {
-      const dt = medianStep(d.t);
+    if (tr.kind === "adev" || tr.kind === "hdev") {
+      const dt = medianStep(d.t), dev = tr.kind === "hdev" ? hdevOf : adevOf, what = tr.kind === "hdev" ? "Hadamard" : "Allan";
       let gaps = 0; for (let k = 1; k < d.t.length; k++) if (d.t[k] - d.t[k - 1] > dt * 5) gaps++;
-      const res = ser.map(({f, y}) => { const a = adevOf(y, dt), s = anStats(null, y), lo = a.reduce((b, p) => !b || p[1] < b[1] ? p : b, null);
+      const res = ser.map(({f, y}) => { const a = dev(y, dt), s = anStats(null, y), lo = a.reduce((b, p) => !b || p[1] < b[1] ? p : b, null);
         return {f, a, items:[["Lowest σ", lo ? lo[1] : NaN], ["at τ", lo ? fmtS(lo[0]) : "–", 1], ["Lowest, ppm of mean", lo ? lo[1] / Math.abs(s.mean) * 1e6 : NaN],
           ["τ0 (spacing)", fmtS(dt), 1], ["Points", s.n, 1]]}; });
       anStatsShow(st, res);
-      if (gaps) { e.className = "mut"; e.textContent = `The interval has ${gaps} gap${gaps > 1 ? "s" : ""}; the Allan deviation treats the readings as evenly spaced.`; }
+      if (gaps) { e.className = "mut"; e.textContent = `The interval has ${gaps} gap${gaps > 1 ? "s" : ""}; the ${what} deviation treats the readings as evenly spaced.`; }
       plot(c, res.map(r => ({xs:r.a.map(p => p[0]), ys:r.a.map(p => p[1])})), {logx:true, logy:true, dots:true, xunit:"s"});
+    } else if (tr.kind === "xy") {
+      if (!tr.x) { e.className = "mut"; e.textContent = "Give the x formula (against …), e.g. a temperature."; st.innerHTML = ""; plot(c, [], {}); return; }
+      let xv; try { xv = anValue(tr.x); } catch (x) { e.textContent = `x: ${x.message}`; st.innerHTML = ""; plot(c, [], {}); return; }
+      if (!xv) return;
+      const fits = ser.map(({y}) => lineFit(xv, y));
+      anStatsShow(st, ser.map(({f}, k) => { const r = fits[k];
+        return {f, items:[["Slope", r.b], ["± (1σ)", r.sb], ["Slope, ppm of mean per x unit", Math.abs(r.ym) > 1000 * r.rs ? r.b / Math.abs(r.ym) * 1e6 : NaN], ["Intercept", r.a], ["r²", r.r2], ["Residual σ", r.rs], ["Points", r.n, 1]]}; }));
+      if (!fits.some(r => r.n >= 3)) { e.className = "mut"; e.textContent = "Fewer than 3 points with both x and y (do the data overlap in time?)."; }
+      plot(c, ser.map(({y}) => ({xs:xv, ys:y})), {dots:true, alpha:.45, fits:fits.map(r => r.n >= 3 ? r : null)});
     } else if (tr.kind === "asd") {
       const dt = medianStep(d.t);
       if (!isTime || !(dt > 0)) { e.textContent = "A spectrum needs the time axis."; st.innerHTML = ""; plot(c, [], {}); return; }
@@ -915,7 +1031,8 @@ function anDraw() {
     } else {
       const span = d.t.length > 1 ? d.t[d.t.length - 1] - d.t[0] : 0, perDay = span >= 86400;
       anStatsShow(st, ser.map(({f, y}) => { const s = anStats(isTime ? d.t : null, y);
-        return {f, items:[["Last", y.length ? y[y.length - 1] : NaN], ["Mean", s.mean], ["Std dev", s.sd], ["Min", s.min], ["Max", s.max], ["Peak to peak", s.max - s.min],
+        let last = NaN; for (let k = y.length - 1; k >= 0; k--) if (isFinite(y[k])) { last = y[k]; break; }
+        return {f, items:[["Last", last], ["Mean", s.mean], ["Std dev", s.sd], ["Min", s.min], ["Max", s.max], ["Peak to peak", s.max - s.min],
           ...(isTime ? [[perDay ? "Drift / day" : "Drift / hour", s.slope * (perDay ? 86400 : 3600)]] : []), ["Points", s.n, 1]]}; }));
       plot(c, ser.map(({y}) => ({xs:xs || [], ys:y})), {time:isTime, notes:isTime ? AN.notes : [], dots:!isTime});
     }
@@ -947,7 +1064,7 @@ function plot(c, S, o) {           // S: [{xs, ys}], one colour each
   const X = x => L + (x - x0) / (x1 - x0) * (W - L - R), Y = v => T + (hi - v) / (hi - lo) * (H - T - B);
   // y grid
   g.textAlign = "right";
-  const ylab = v => { if (o.logy) return Number.isInteger(v) ? (10 ** v).toExponential(0) : (10 ** v).toPrecision(2); const dd = Math.max(0, Math.min(9, 1 - Math.floor(Math.log10((hi - lo) / 4))));
+  const ylab = v => { if (o.logy) { const a = 10 ** v; return Number.isInteger(v) ? a.toExponential(0) : a < 1e-3 || a >= 1e5 ? a.toExponential(1) : a.toPrecision(2); } const dd = Math.max(0, Math.min(9, 1 - Math.floor(Math.log10((hi - lo) / 4))));
     const a = Math.abs(v); return a !== 0 && (a < 1e-4 || a >= 1e7) ? v.toExponential(3) : v.toFixed(dd); };
   const yt = o.logy ? decades(lo, hi) : [0, 1, 2, 3, 4].map(k => lo + (hi - lo) * k / 4);
   for (const v of yt) { const y = Y(v); g.beginPath(); g.moveTo(L, y + .5); g.lineTo(W - R, y + .5); g.stroke(); g.fillText(ylab(v), L - 6, y + 4); }
@@ -966,7 +1083,7 @@ function plot(c, S, o) {           // S: [{xs, ys}], one colour each
       const bw = Math.max(1, X(x0 + o.bars) - X(x0) - 1);
       for (let i = 0; i < ys.length; i++) if (ys[i] > 0) g.fillRect(X(xs[i]) - bw / 2, Y(ys[i]), bw, Y(0) - Y(ys[i]));
     } else if (o.dots && n > 1 && !o.logx) {
-      const st = Math.max(1, Math.floor(n / 20000));
+      const st = Math.max(1, Math.floor(n / 20000)); if (o.alpha) g.globalAlpha = o.alpha;
       for (let i = 0; i < ys.length; i += st) if (isFinite(xs[i]) && isFinite(ys[i])) g.fillRect(X(xs[i]) - 1, Y(ys[i]) - 1, 2, 2);
     } else {
       // a gap much longer than the usual spacing (job stopped, gateway restarted) breaks the line
@@ -992,6 +1109,9 @@ function plot(c, S, o) {           // S: [{xs, ys}], one colour each
     }
   });
   g.globalAlpha = 1;
+  if (o.fits) { g.save(); g.beginPath(); g.rect(L, T, W - L - R, H - T - B); g.clip(); g.lineWidth = 2;
+    o.fits.forEach((f, k) => { if (!f) return; g.strokeStyle = pal[k % pal.length]; g.beginPath(); g.moveTo(X(x0), Y(f.a + f.b * x0)); g.lineTo(X(x1), Y(f.a + f.b * x1)); g.stroke(); });
+    g.restore(); }
   if (o.time) {
     // run notes: dashed line and text at their time; a pause (paused ... resumed/stopped) is a shaded band
     const notes = o.notes || [], marks = [];
@@ -1060,12 +1180,18 @@ const AN_HELP = `<b>Formulas</b> use the run's columns by name (a name with odd 
   <tr><td class="mono">ppm(hp3456)</td><td>deviation from the interval's mean in ppm; <span class="mono">ppm(x, 10)</span> from 10</td></tr>
   <tr><td class="mono">ma(hp3456, 60)</td><td>moving average over 60 points</td></tr>
   <tr><td class="mono">x - mean(x)</td><td><span class="mono">mean(x)</span> is the interval's mean; <span class="mono">t</span> is seconds since the interval's start</td></tr>
+  <tr><td class="mono">lag(room.k2000, 600)</td><td>the value 600 s earlier (a thermal lag, say)</td></tr>
+  <tr><td class="mono">room.k2000</td><td>a column of other data (<b>Add data</b>: another job, a past run or an imported CSV file), lined up with this run</td></tr>
   <tr><td class="mono">abs sqrt exp ln log10 pow min max</td><td>the usual functions, value by value</td></tr></tbody></table></div>
   <div style="margin-top:6px"><b>Interval:</b> drag across a time series to zoom in; Back returns to the previous one. Long intervals come as means of a few consecutive readings
   (shown next to the interval), which keeps the Allan deviation right from that averaging time up. Plots and formulas are remembered per job in this browser.</div>
   <div style="margin-top:6px"><b>Spectrum (ASD):</b> amplitude spectral density in the formula's unit per √Hz (V/√Hz for volts), by Welch's method: Hann window, 50 % overlap,
   each segment's linear trend removed, segments about a quarter of the longest unbroken stretch. Gaps (a pause, a restart) split the data; no segment spans one.
-  The white floor is the median over the top decade: for white noise, the noise in a bandwidth B is that × √B.</div>`;
+  The white floor is the median over the top decade: for white noise, the noise in a bandwidth B is that × √B.</div>
+  <div style="margin-top:6px"><b>Hadamard deviation:</b> like the Allan deviation but blind to a steady (linear) drift, so long averaging times show the noise rather than the drift.</div>
+  <div style="margin-top:6px"><b>Scatter + line fit:</b> the plot's formulas against an x formula, with a straight-line fit. For a temperature coefficient:
+  <span class="mono">ppm(hp3456)</span> against <span class="mono">pt100(room.k2000)</span> gives ppm/K as the slope; try <span class="mono">lag()</span> on the temperature if the
+  reference follows it late. <b>Other data</b> is interpolated at this run's readings; where it has no reading within 5 of its spacings the value is missing (shown as the overlap %).</div>`;
 
 async function selJob(id) {
   JSEL = id; JRUN = null; AN.data = null; anRestore();
@@ -1094,6 +1220,7 @@ async function showRun() {
       <button class="sm" id="an-back" onclick="anBack()" disabled title="The interval shown before">Back</button>
       <label class="f">X axis<select id="an-x" onchange="AN.x=this.value;anSave();anFetch()"></select></label>
       <span class="mut" id="an-info" aria-live="polite"></span></div>
+    <div id="an-src" class="ansrc"></div>
     <datalist id="an-cols"></datalist><div id="an-plots"></div>
     <div class="bar" style="margin-top:8px"><button class="sm" onclick="anAdd()">Add plot</button><button class="sm" onclick="anCsv()">Download shown data (CSV)</button>
       <button class="sm" onclick="$('#an-help').classList.toggle('hide')" aria-controls="an-help">Formula help</button></div>
@@ -1109,9 +1236,89 @@ async function showRun() {
   drawNotes();
   let m; try { m = (await anGet([], 1e18, null)).meta; } catch (e) { anInfo(e.message); return; }
   AN.meta = m; AN.cols = m.numeric;
+  try { DATASETS = (await api("/api/datasets")).datasets; } catch (e) { DATASETS = []; }
+  await Promise.all(AN.sources.map(anSrcInit));
+  anSrcDraw();
   if (!AN.traces.length && AN.cols.length) AN.traces = [{f:/^[A-Za-z_]\w*$/.test(AN.cols[0]) ? AN.cols[0] : `[${AN.cols[0]}]`, kind:"time"}];
   anPanels();
   await anFetch();
+}
+/* the "other data" row: sources usable in formulas as name.column */
+function anSrcLabel(s) {
+  if (s.src.startsWith("data:")) { const m = DATASETS.find(x => x.id === s.src.slice(5)); return `file ${m ? m.name : "(deleted)"}`; }
+  const j = JOBS.find(x => x.id === s.src.slice(4)), runs = (AN.srcRuns[s.src.slice(4)] || {}).runs || [], r = runs.find(x => x.id === s.run);
+  return `${j ? j.name : "(deleted job)"} · ${s.run === "auto" ? "runs at the same time" : `run ${r && r.started ? when(r.started) : s.run}`}`;
+}
+function anSrcDraw() {
+  const el = $("#an-src"); if (!el) return;
+  const chips = AN.sources.map((x, k) => { const cov = AN.cover[x.name], cols = AN.srcCols[x.name];
+    return `<span class="srcchip"><b class="mono">${esc(x.name)}</b> = ${esc(anSrcLabel(x))}${x.align === "start" ? " · lined up by run start" : ""}${
+      cov != null && anUsesSources() ? ` · <span class="${cov < .5 ? "err" : "mut"}">${Math.round(cov * 100)} % overlap</span>` : ""}${
+      cols && !cols.length ? ` · <span class="err">${esc(x.err || "no numeric columns")}</span>` : ""}
+      <button class="sm" title="Columns: ${esc((cols || []).join(", "))}" onclick="anSrcHelp(${k})">columns</button><button class="sm" aria-label="Remove ${esc(x.name)}" onclick="anSrcDel(${k})">✕</button></span>`; }).join("");
+  el.innerHTML = `<div class="bar" style="gap:6px;align-items:center"><span class="mut">Other data</span>${chips || '<span class="mut">none: formulas can use other jobs and imported files as <span class="mono">name.column</span></span>'}
+    <button class="sm" onclick="anSrcForm()">Add data</button></div><div id="an-srcform"></div>`;
+}
+function anSrcHelp(k) { const x = AN.sources[k], cols = AN.srcCols[x.name] || [];
+  toast(cols.length ? `${x.name}: ${cols.map(c => `${x.name}.${/^[A-Za-z_]\w*$/.test(c) ? c : `[${c}]`}`).join(", ")}` : `${x.name}: no numeric columns`); }
+function anSrcDel(k) { const n = AN.sources[k].name; AN.sources.splice(k, 1); delete AN.srcCols[n]; delete AN.cover[n]; anSave(); anSrcDraw(); anPanels(); anRefresh(); }
+async function anSrcForm(keep) {
+  const el = $("#an-srcform"); if (!el) return;
+  if (el.innerHTML && !keep) { el.innerHTML = ""; return; }
+  const jobsOpt = JOBS.map(j => `<option value="job:${j.id}">${esc(j.name)}${j.id === JSEL ? " (this job)" : ""}</option>`).join("");
+  const dataOpt = DATASETS.map(d => `<option value="data:${d.id}">${esc(d.name)} · ${d.rows.toLocaleString()} rows · ${when(d.first)} to ${when(d.last)}</option>`).join("");
+  el.innerHTML = `<div class="card" style="margin:6px 0;background:var(--soft)"><div class="bar" style="align-items:flex-end">
+    <label class="f">From<select id="as-src" onchange="anSrcFormRuns()"><optgroup label="Jobs">${jobsOpt}</optgroup>${dataOpt ? `<optgroup label="Imported files">${dataOpt}</optgroup>` : ""}</select></label>
+    <label class="f" id="as-runl">Run<select id="as-run" onchange="anSrcFormAlign()"></select></label>
+    <label class="f" id="as-alignl">Line up<select id="as-align"><option value="time">by time</option><option value="start">by run start</option></select></label>
+    <label class="f">Name in formulas<input id="as-name" class="mono" style="width:9em" spellcheck="false"></label>
+    <button onclick="anSrcAdd()">Add</button>
+    <label class="btn sm" style="cursor:pointer">Import CSV file…<input type="file" accept=".csv,.txt,.tsv,text/csv" hidden onchange="anImport(this)"></label>
+    <button class="sm danger hide" id="as-deldata" onclick="anDataDel()">Delete this file</button></div>
+    <div class="mut" style="margin-top:6px">Another job's readings, or a CSV file (a time column, then values), lined up with this run: by time (interpolated at this run's readings), or a past run by its start, to compare runs.
+    Use them in formulas as <span class="mono">name.column</span>, e.g. <span class="mono">pt100(room.k2000)</span>.</div></div>`;
+  await anSrcFormRuns();
+}
+async function anSrcFormRuns() {
+  const v = $("#as-src").value, isData = v.startsWith("data:");
+  $("#as-runl").classList.toggle("hide", isData); $("#as-deldata").classList.toggle("hide", !isData);
+  if (!isData) { let runs = []; try { runs = await anSrcRuns({src:v}, true); } catch (e) {}
+    $("#as-run").innerHTML = `<option value="auto">runs at the same time</option>` + runs.filter(r => !(v === "job:" + JSEL && r.id === JRUN))
+      .map(r => `<option value="${esc(r.id)}">${esc(r.started ? new Date(r.started * 1000).toLocaleString([], {hour12:false}) : r.id)} · ${esc(r.status)}</option>`).join(""); }
+  const base = isData ? (DATASETS.find(d => d.id === v.slice(5)) || {}).name : (JOBS.find(j => j.id === v.slice(4)) || {}).name;
+  let n = ((base || "data").toLowerCase().match(/[a-z][a-z0-9]*/) || ["data"])[0].slice(0, 12), k = 2, n0 = n;
+  while (AN.sources.some(x => x.name === n) || AN.cols.some(c => anIdent(c) === n) || AF_EW[n] || AF_SER[n] || n === "t" || n === "pi") n = n0 + k++;
+  $("#as-name").value = n;
+  anSrcFormAlign();
+}
+function anSrcFormAlign() { const v = $("#as-src").value, auto = !v.startsWith("data:") && $("#as-run").value === "auto";
+  $("#as-alignl").classList.toggle("hide", auto); if (auto) $("#as-align").value = "time"; }
+async function anSrcAdd() {
+  const name = $("#as-name").value.trim(), src = $("#as-src").value;
+  if (!/^[A-Za-z_]\w*$/.test(name)) { toast("The name must be a word: letters, digits, _", true); return; }
+  if (AN.sources.some(x => x.name === name) || AN.cols.some(c => anIdent(c) === name) || AF_EW[name] || AF_SER[name] || ["t", "pi"].includes(name)) { toast(`"${name}" is already used`, true); return; }
+  const s = {name, src, run:src.startsWith("data:") ? "" : $("#as-run").value, align:$("#as-align").value};
+  await anSrcInit(s); delete s.err;
+  AN.sources.push(s); anSave(); $("#an-srcform").innerHTML = ""; anSrcDraw(); anPanels();
+  toast(`${name}: ${(AN.srcCols[name] || []).length} columns, e.g. ${name}.${anIdent((AN.srcCols[name] || ["column"])[0])}`);
+}
+async function anImport(inp) {
+  const f = inp.files[0]; inp.value = ""; if (!f) return;
+  const send = () => fetch(`/api/datasets/upload?name=${encodeURIComponent(f.name.replace(/\.\w+$/, ""))}`, {method:"POST", body:f, headers:{"Content-Type":"text/csv"}});
+  try {
+    let r = await send(), d = await r.json().catch(() => ({}));
+    if (!r.ok && d.login && await askLogin("Log in to import a file.")) { r = await send(); d = await r.json().catch(() => ({})); }
+    if (!r.ok) throw new Error(d.error || `${r.status} ${r.statusText}`);
+    DATASETS = (await api("/api/datasets")).datasets;
+    toast(`Imported ${d.dataset.name}: ${d.dataset.rows.toLocaleString()} rows, ${d.dataset.columns.length} columns${d.dataset.skipped ? `, ${d.dataset.skipped} rows without a time skipped` : ""}`);
+    await anSrcForm(true); $("#as-src").value = "data:" + d.dataset.id; await anSrcFormRuns();
+  } catch (e) { toast(`Import: ${e.message}`, true); }
+}
+async function anDataDel() {
+  const id = $("#as-src").value.slice(5), m = DATASETS.find(d => d.id === id); if (!m) return;
+  if (!confirm(`Delete the imported file "${m.name}"?`)) return;
+  const r = await act(() => api(`/api/datasets/${id}/delete`, {}), "Deleted"); if (!r) return;
+  DATASETS = DATASETS.filter(d => d.id !== id); await anSrcForm(true);
 }
 async function liveRun() {
   if (!JSEL || !JRUN || !$("#an-plots")) return;
