@@ -31,6 +31,7 @@ TCPIP::<pi-ip>::k2000::INSTR         # any instrument by an alias set on the web
 | `tests/hw_tests.py` | tests against the bench instruments (parallel use, FIFO, locks, binary, speed) |
 | `tests/jobs_selftest.py` | jobs and their web API without hardware: runs, resume after restart, schedules, retries |
 | `tests/security_selftest.py` | login lockout, Host/Origin checks, login-only pages, address allowlist |
+| `tests/logger_selftest.py` | query-logger jobs against a fake instrument: reply numbers into named columns, overflow as empty, resumed runs |
 | `tests/listen_selftest.py` | listen mode for RS-232 devices that send readings by themselves, on a pseudo-terminal |
 | `tests/series_selftest.py` | the results plots' data: columns, intervals, block means, growing and rewritten files |
 | `tests/srq_selftest.py` | SRQ events with a simulated bus: interrupt channel, autopoll status byte, several links |
@@ -216,8 +217,14 @@ table below.
 A job is a measurement the gateway runs on its own, so no PC has to stay on.
 
 * **Query logger:** sends a query at a fixed interval (and a setup command at
-  each start), records the first number of every reply and the full reply.
-  Runs inside the gateway; needs nothing else.
+  each start), records the numbers of every reply and the full reply.
+  Runs inside the gateway; needs nothing else. With no *Columns* only the
+  first number is logged, as `value`; with column names (`t1, t2, t3, t4`) the
+  reply's numbers go into those columns in order, so one job logs all four
+  sensors of `temps` with `READ?`. Missing numbers, and 9.9E37 (SCPI overflow
+  or not-a-number), are logged as empty cells. A run keeps the columns it
+  started with; changed names apply from the next run. *Wait until stable*
+  watches the first column.
 * **Script:** a pymeasure `Procedure` or a plain Python script from the
   *Scripts* tab, run by `jobrunner.py` in its own process with the jobs
   virtualenv's python. It reaches the instruments through the gateway over
@@ -479,6 +486,7 @@ seconds, 0 means none):
 | `resource`, `query`, `setup` | logger: instrument (alias, `gpib0,16`, ...), query sent each time, command sent at each start |
 | `interval_s`, `timeout_s` | logger: seconds between queries (0.2 to 86400, default 1) and reply timeout (0.1 to 120, default 5) |
 | `expect` | logger: `len=N` or a regular expression the reply must match; otherwise the setup is sent again and the query repeated |
+| `columns` | logger: names for the reply's numbers, in order (`t1, t2, t3, t4`); empty: the first number only, as `value` |
 | `settle_target`, `settle_tol_pct`, `settle_count` | logger: before logging, wait for `settle_count` readings in a row within `settle_tol_pct` % (default 1) of `settle_target` (empty or 0 readings: no wait) |
 | `script`, `params`, `procedure` | script: reference (`builtin/...` or `user/...`), parameter values `{name: value}`, Procedure class if the file has several |
 | `start_at`, `stop_at` | start at a time; stop for good at a time |

@@ -510,13 +510,14 @@ async function editJob(id) {
     <label class="f">Instrument<input id="j-res" list="j-list" value="${esc(j.resource || "")}"><datalist id="j-list">${opts}</datalist></label>
     <label class="f">Setup, sent at each start<input id="j-setup" class="mono" value="${esc(j.setup || "")}" placeholder=":SENS:FUNC 'VOLT:DC'"></label>
     <label class="f">Query, every interval<input id="j-query" class="mono" value="${esc(j.query || "")}" placeholder=":FETCH?"></label>
+    <label class="f">Columns for the numbers of a reply<input id="j-cols" class="mono" value="${esc(j.columns || "")}" placeholder="value  (or e.g. t1, t2, t3, t4)"></label>
     <label class="f">Interval (s)<input id="j-int" type="number" min="0.2" step="0.1" value="${j.interval_s || 1}"></label>
     <label class="f">Timeout (s)<input id="j-tmo" type="number" min="0.1" step="0.1" value="${j.timeout_s || 5}"></label>
     <label class="f">Expected reply (regex or len=N)<input id="j-expect" class="mono" value="${esc(j.expect || "")}" placeholder="len=13"></label>
     <label class="f">Wait until stable at<input id="j-stgt" type="number" step="any" value="${j.settle_target ?? ""}" placeholder="target (empty: no wait)"></label>
     <label class="f">within (%)<input id="j-stol" type="number" min="0" step="any" value="${j.settle_tol_pct ?? 1}"></label>
     <label class="f">for readings in a row<input id="j-scnt" type="number" min="0" value="${j.settle_count || 5}"></label></div>
-    <div class="mut" style="margin-top:6px">The first number of each reply is logged; the full reply goes into the CSV. After an error, or a reply that doesn't match the expected one, the setup is sent again and the query repeated. Keithley 2000: query <span class="mono">:FETCH?</span> (<span class="mono">READ?</span> gives error -213 while it measures continuously). HP 3456A: setup <span class="mono">H F1 R1 T4</span>, query <span class="mono">T3</span>.</div></div>
+    <div class="mut" style="margin-top:6px">The numbers of each reply are logged in order, one per column name (empty: only the first, as <span class="mono">value</span>); the full reply goes into the CSV too. 9.9E37 (overflow, or no reading) is logged as empty. A running job keeps its columns until its next run. After an error, or a reply that doesn't match the expected one, the setup is sent again and the query repeated. Keithley 2000: query <span class="mono">:FETCH?</span> (<span class="mono">READ?</span> gives error -213 while it measures continuously). HP 3456A: setup <span class="mono">H F1 R1 T4</span>, query <span class="mono">T3</span>.</div></div>
    <div id="j-script" style="margin-top:10px"><div class="form"><label class="f">Script<select id="j-scr" onchange="jobParams()">${SCRIPTS.map(s => `<option value="${esc(s.ref)}"${s.ref === j.script ? " selected" : ""}>${esc(s.name)}${s.builtin ? "" : " (yours)"}</option>`).join("")}</select></label></div>
     <div class="mut" id="j-doc" style="margin:6px 0"></div><div class="form" id="j-params"></div></div>
    <h2 style="margin-top:14px">Schedule</h2><div class="form">
@@ -580,7 +581,7 @@ async function saveJob(id, start) {
     on_boot:$("#j-boot").value, on_error:$("#j-err").value, retry_delay_s:+$("#j-rdel").value, max_retries:+$("#j-rmax").value,
     exclusive:$("#j-excl").checked, local_at_end:$("#j-local").checked};
   if (kind === "logger") Object.assign(body, {resource:$("#j-res").value, setup:$("#j-setup").value, query:$("#j-query").value, interval_s:+$("#j-int").value, timeout_s:+$("#j-tmo").value,
-    expect:$("#j-expect").value, settle_target:$("#j-stgt").value, settle_tol_pct:$("#j-stol").value, settle_count:$("#j-stgt").value === "" ? 0 : +$("#j-scnt").value});
+    expect:$("#j-expect").value, columns:$("#j-cols").value, settle_target:$("#j-stgt").value, settle_tol_pct:$("#j-stol").value, settle_count:$("#j-stgt").value === "" ? 0 : +$("#j-scnt").value});
   else Object.assign(body, {script:$("#j-scr").value, params:readParams(), procedure:(SCRIPT_DESC[$("#j-scr").value] || {}).class || ""});
   const r = await act(() => api("/api/jobs/save", body), start ? "Saved and started" : "Saved");
   if (r) { $("#jedit").classList.add("hide"); await PAGES_RENDER.jobs.live(); selJob(r.id); }

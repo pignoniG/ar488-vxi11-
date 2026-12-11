@@ -44,6 +44,39 @@ log = logging.getLogger("webui.jobs")
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUILTIN_SCRIPTS = os.path.join(HERE, "scripts")
 FLOAT_RE = re.compile(rb"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+COLUMN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,31}$")
+RESERVED_COLUMNS = {"time", "reply", "local_time"}
+SCPI_NAN = 9.9e37               # SCPI not-a-number / overflow (9.91E37, 9.9E37): logged as empty
+
+
+def parse_columns(spec):
+    """Names for the numbers of a logger reply: "t1, t2 t3" -> ["t1", "t2", "t3"];
+    empty -> ["value"]. ValueError if a name is bad, reserved or repeated."""
+    names = [n for n in re.split(r"[\s,;]+", str(spec or "").strip()) if n]
+    if not names:
+        return ["value"]
+    if len(names) > 32:
+        raise ValueError("at most 32 columns")
+    for n in names:
+        if not COLUMN_RE.match(n) or n.lower() in RESERVED_COLUMNS:
+            raise ValueError(f"column name {n!r}: letters, digits and _, not time, reply or local_time")
+    if len({n.lower() for n in names}) != len(names):
+        raise ValueError("column names must differ")
+    return names
+
+
+def reply_values(txt, n):
+    """The first n numbers of a reply, None for missing ones and for SCPI's
+    not-a-number/overflow (9.9E37 and up)."""
+    out = []
+    for m in FLOAT_RE.finditer(txt.encode("latin-1")):
+        v = float(m.group(0))
+        out.append(None if abs(v) >= SCPI_NAN else v)
+        if len(out) == n:
+            break
+    return out + [None] * (n - len(out))
+
+
 SCRIPT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,60}\.py$")
 STOP_GRACE_S = 15               # SIGTERM -> SIGKILL
 TICK_S = 1.0
@@ -162,6 +195,8 @@ class LoggerRunner(threading.Thread):
         self.started_at = now()
         self.last_at = None
         self.csv_path = os.path.join(rdir, "data.csv")
+        self.columns = parse_columns(cfg.get("columns"))
+        self._header = None             # the CSV's columns, read from the file if it exists
 
     def alive(self):
         return self.is_alive()
@@ -206,12 +241,11 @@ class LoggerRunner(threading.Thread):
                         txt = (reply or b"").decode("latin-1").strip()
                         problem = None if expect(txt) else f"unexpected reply {txt[:40]!r}"
                     if problem is None:
-                        m = FLOAT_RE.search(txt.encode("latin-1"))
-                        return (float(m.group(0)) if m else None), txt
+                        return reply_values(txt, len(self.columns)), txt
                     if attempt == 1:
                         send_setup(problem)
                 self._error(problem)
-                return None, txt
+                return [None] * len(self.columns), txt
 
             send_setup()
             interval = max(0.2, float(c.get("interval_s", 1)))
@@ -222,11 +256,11 @@ class LoggerRunner(threading.Thread):
             nxt = time.monotonic()
             while not self.stop_ev.is_set():
                 t = now()
-                v, txt = query()
+                vals, txt = query()
                 self.count += 1
                 self.last_at = t
                 self.last_reply = txt[:80]
-                self._append(t, v, txt)
+                self._append(t, vals, txt)
                 nxt += interval
                 delay = nxt - time.monotonic()
                 if delay < 0:                   # fell behind (slow instrument): don't burst
@@ -246,7 +280,8 @@ class LoggerRunner(threading.Thread):
         ok, tol = 0, abs(target) * tol_pct / 100
         prog = os.path.join(os.path.dirname(self.csv_path), "progress.json")
         while not self.stop_ev.is_set():
-            v, _ = query()
+            vals, _ = query()
+            v = vals[0]
             ok = ok + 1 if v is not None and abs(v - target) <= tol else 0
             write_json(prog, {"t": now(), "message": f"waiting for stable readings ({ok}/{count}), last {v}"})
             if ok >= count:
@@ -258,15 +293,34 @@ class LoggerRunner(threading.Thread):
         self.errors += 1
         self.last_error = f"{time.strftime('%H:%M:%S')} {msg}"
 
-    def _append(self, t, v, txt):
-        new = not os.path.exists(self.csv_path)
+    def _csv_header(self):
+        """The columns of this run's CSV: the file's own when it exists (a resumed
+        run keeps its columns even if the job's were changed), else new ones."""
+        if self._header is None:
+            try:
+                with open(self.csv_path, newline="") as f:
+                    self._header = next(csv.reader(f), None)
+            except OSError:
+                pass
+            if self._header:
+                lost = [n for n in self.columns if n not in self._header]
+                if lost:
+                    self._error(f"columns {', '.join(lost)} aren't in this run's file; "
+                                "changed columns apply from the next run")
+        return self._header
+
+    def _append(self, t, vals, txt):
+        cells = {n: "" if v is None else repr(v) for n, v in zip(self.columns, vals)}
+        cells.update(time=f"{t:.3f}", reply=txt[:200],
+                     local_time=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)) + f".{int(t % 1 * 1000):03d}")
         try:
+            header = self._csv_header()
             with open(self.csv_path, "a", newline="") as f:
                 w = csv.writer(f)
-                if new:
-                    w.writerow(["time", "value", "reply", "local_time"])
-                w.writerow([f"{t:.3f}", "" if v is None else repr(v), txt[:200],
-                            time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)) + f".{int(t % 1 * 1000):03d}"])
+                if not header:
+                    header = self._header = ["time", *self.columns, "reply", "local_time"]
+                    w.writerow(header)
+                w.writerow([cells.get(n, "") for n in header])
         except OSError as e:
             self._error(f"CSV: {e}")
 
@@ -467,7 +521,9 @@ def save_job(body):
                  settle_target=None if target in (None, "") else _num(body, "settle_target", 0, -1e30, 1e30,
                                                                        "stable target"),
                  settle_tol_pct=_num(body, "settle_tol_pct", 1, 0, 100, "stable tolerance"),
-                 settle_count=int(_num(body, "settle_count", 0, 0, 10000, "stable readings")))
+                 settle_count=int(_num(body, "settle_count", 0, 0, 10000, "stable readings")),
+                 columns=", ".join(parse_columns(body.get("columns"))) if str(body.get("columns") or "").strip()
+                 else "")
     elif kind == "script":
         ref = str(body.get("script", ""))
         if not os.path.exists(script_path(ref)):
