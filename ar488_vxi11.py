@@ -554,7 +554,11 @@ TERMS = {"lf": b"\n", "cr": b"\r", "crlf": b"\r\n", "lfcr": b"\n\r", "none": b""
 SERIAL_KEYS = {"port": str, "baud": int, "data_bits": int, "parity": str, "stop_bits": float,
                "flow": str, "write_termination": str, "read_termination": str,
                "stb_query": str, "trigger_cmd": str, "local_cmd": str, "remote_cmd": str,
-               "clear_cmd": str, "description": str}
+               "clear_cmd": str, "description": str, "mode": str, "stale_s": float}
+LISTEN_LINE_RE = re.compile(r"^\s*([A-Za-z_][\w.\-]*)\s*[=:]\s*(\S.*?)\s*$")
+LISTEN_NUM_RE = re.compile(r"^\s*[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?\s*$")
+LISTEN_ALL = ("READ?", "FETCH?", "FETC?", "MEAS?", "DATA?")
+SCPI_NAN = "9.91E37"
 
 
 def serial_config_errors(cfg):
@@ -582,6 +586,13 @@ def serial_config_errors(cfg):
         errs.append("write_termination: lf, cr, crlf or lfcr")
     if str(cfg.get("read_termination", "auto")) not in ("auto", "lf", "cr", "crlf", "lfcr"):
         errs.append("read_termination: auto, lf, cr, crlf or lfcr")
+    if str(cfg.get("mode", "query")) not in ("query", "listen"):
+        errs.append("mode: query or listen")
+    try:
+        if float(cfg.get("stale_s", 30)) < 0:
+            errs.append("stale_s: 0 or more")
+    except (TypeError, ValueError):
+        errs.append("stale_s: a number of seconds")
     return errs
 
 
@@ -591,13 +602,26 @@ class SerialInstrument:
 
     Messages are lines: a write gets the instrument's terminator appended (any
     CR/LF the client put at the end is replaced), and a read returns one line,
-    ending in LF whatever the instrument uses, so clients see GPIB-style replies."""
+    ending in LF whatever the instrument uses, so clients see GPIB-style replies.
+
+    mode = "listen" is for devices that send readings on their own (an Arduino
+    printing "t1=+18.25" lines): a thread reads the port all the time and keeps
+    the latest value of each key, and the gateway answers queries from those:
+    READ? all values (keys in natural order), <key>? one value, KEYS?, AGE?,
+    LINE? (last line) and *IDN?. A value older than stale_s reads as 9.91E37
+    (SCPI not-a-number). Other commands are passed on to the device."""
 
     def __init__(self, name, port, baud=9600, data_bits=8, parity="N", stop_bits=1,
                  flow="none", write_termination="lf", read_termination="auto",
                  stb_query="", trigger_cmd="*TRG", local_cmd="", remote_cmd="",
-                 clear_cmd="", description=""):
+                 clear_cmd="", description="", mode="query", stale_s=30):
         self.name = name
+        self.values = {}            # listen mode: key -> (text, time received)
+        self.last_line = ("", 0.0)
+        self.lines = 0
+        self.retired = False        # deleted: the listener thread ends
+        self._listener = None
+        self._reply = None
         self.lock = threading.Lock()
         self.ser = None
         self.current_port = None
@@ -610,7 +634,8 @@ class SerialInstrument:
                        stop_bits=stop_bits, flow=flow, write_termination=write_termination,
                        read_termination=read_termination, stb_query=stb_query,
                        trigger_cmd=trigger_cmd, local_cmd=local_cmd, remote_cmd=remote_cmd,
-                       clear_cmd=clear_cmd, description=description)
+                       clear_cmd=clear_cmd, description=description, mode=mode,
+                       stale_s=stale_s)
 
     def configure(self, **kw):
         for k, v in kw.items():
@@ -640,7 +665,7 @@ class SerialInstrument:
                 self.port, self.baud, bytesize=self.data_bits, parity=PARITIES[self.parity],
                 stopbits=self.stop_bits, xonxoff=self.flow == "xonxoff",
                 rtscts=self.flow == "rtscts", dsrdtr=self.flow == "dsrdtr",
-                timeout=0.02, write_timeout=10)
+                timeout=0.2 if self.mode == "listen" else 0.02, write_timeout=10)
         except BaseException:
             self.close()
             raise
@@ -686,6 +711,9 @@ class SerialInstrument:
         self.ser.flush()
 
     def write(self, data, end=True):
+        if self.mode == "listen":
+            return self._listen_write(data)
+
         def f():
             if end:
                 self._send(data.rstrip(b"\r\n") + TERMS[self.write_termination])
@@ -694,10 +722,18 @@ class SerialInstrument:
         self._run(f)
 
     def command(self, cmd):
+        if self.mode == "listen":
+            return self._listen_write(cmd.encode("latin-1"))
         self._run(lambda: self._send(cmd.encode("latin-1") + TERMS[self.write_termination]))
 
     def read(self, timeout_s):
         """One line, returned with a single LF at the end."""
+        if self.mode == "listen":
+            with self.lock:
+                r, self._reply = self._reply, None
+            if r is None:
+                raise ReadTimeout()
+            return r.encode("latin-1") + b"\n"
         return self._run(self._readline, timeout_s)
 
     def _readline(self, timeout_s):
@@ -732,7 +768,7 @@ class SerialInstrument:
 
     def stb(self):
         """Status byte by query (RS-232 has no serial poll), as one exchange."""
-        if not self.stb_query:
+        if not self.stb_query or self.mode == "listen":
             raise NotSupported()
 
         def f():
@@ -746,6 +782,14 @@ class SerialInstrument:
 
     def simple(self, op):
         cmd = {"clear": self.clear_cmd, "trigger": self.trigger_cmd, "local": self.local_cmd}[op]
+        if self.mode == "listen":
+            if op == "clear":
+                with self.lock:
+                    self._reply = None
+                return
+            if not cmd:
+                raise NotSupported()
+            return self._listen_write(cmd.encode("latin-1"))
         if op == "clear":
             def f():
                 self.ser.reset_output_buffer()
@@ -754,6 +798,121 @@ class SerialInstrument:
         if not cmd:
             raise NotSupported()
         self.command(cmd)
+
+
+    # ---- listen mode
+    @staticmethod
+    def _natural(k):
+        return [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", k.lower())]
+
+    def keys(self):
+        return sorted(self.values, key=self._natural)
+
+    def value_text(self, key, now=None):
+        txt, t = self.values[key]
+        now = time.time() if now is None else now
+        return SCPI_NAN if self.stale_s and now - t > self.stale_s else txt
+
+    def _answer(self, q):
+        u = q.upper()
+        now = time.time()
+        keys = self.keys()
+        if u == "*IDN?":
+            return f"AR488-VXI11,{self.name} listener,0,{self.description or os.path.basename(self.port)}"
+        if u in LISTEN_ALL:
+            return ",".join(self.value_text(k, now) for k in keys) or SCPI_NAN
+        if u in ("KEYS?", "CAT?"):
+            return ",".join(keys)
+        if u == "AGE?":
+            return ",".join(f"{now - self.values[k][1]:.1f}" for k in keys)
+        if u == "LINE?":
+            return self.last_line[0]
+        k = next((k for k in keys if k.upper() + "?" == u), None)
+        if k is not None:
+            return self.value_text(k, now)
+        if u.endswith(":AGE?"):
+            k = next((k for k in keys if k.upper() + ":AGE?" == u), None)
+            if k is not None:
+                return f"{now - self.values[k][1]:.1f}"
+        return (f"ERROR: unknown query {q}. Use READ?, KEYS?, AGE?, LINE?, *IDN? "
+                f"or one of {', '.join(k + '?' for k in keys) or '(no readings yet)'}")
+
+    def _listen_write(self, data):
+        """A query is answered from the stored readings; anything else goes to the device."""
+        text = data.decode("latin-1").strip()
+        if not text:
+            return
+        if text.endswith("?"):
+            with self.lock:
+                self._reply = self._answer(text)
+            return
+
+        def f():
+            self._reply = None
+            self.ser.write(text.encode("latin-1") + TERMS[self.write_termination])
+            self.ser.flush()
+        self._run(f)
+
+    def _take_line(self, raw):
+        line = raw.decode("latin-1").strip()
+        if not line:
+            return
+        t = time.time()
+        self.lines += 1
+        self.last_line = (line, t)
+        m = LISTEN_LINE_RE.match(line)
+        if m:
+            self.values[m.group(1)] = (m.group(2), t)
+        elif LISTEN_NUM_RE.match(line):
+            self.values["value"] = (line.strip(), t)
+
+    def start_listener(self):
+        if self.mode != "listen" or self.retired or (self._listener and self._listener.is_alive()):
+            return
+        self._listener = threading.Thread(target=self._listen_loop, name=f"listen-{self.name}",
+                                          daemon=True)
+        self._listener.start()
+
+    def _listen_loop(self):
+        buf, failing = bytearray(), False
+        while self.mode == "listen" and not self.retired:
+            with self.lock:
+                if self.ser is None:
+                    try:
+                        self.open()
+                        buf.clear()
+                        failing = False
+                    except (AdapterError, *SERIAL_ERRORS) as e:
+                        if not failing:
+                            log.error("%s: can't open %s: %s (retrying every 5 s)", self.name, self.port, e)
+                            self.last_error = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {e}"
+                        failing = True
+                s = self.ser
+            if s is None:
+                time.sleep(5)
+                continue
+            try:
+                chunk = s.read(256)
+            except Exception as e:          # noqa: BLE001  unplugged, or closed by a settings change
+                with self.lock:
+                    if self.ser is s:
+                        log.error("%s: serial error: %s", self.name, e)
+                        self.serial_errors += 1
+                        self.last_error = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {e}"
+                        self.close()
+                time.sleep(1)
+                continue
+            if not chunk:
+                continue
+            buf += chunk
+            while True:
+                i = min((j for j in (buf.find(b"\r"), buf.find(b"\n")) if j >= 0), default=-1)
+                if i < 0:
+                    break
+                self._take_line(bytes(buf[:i]))
+                del buf[:i + 1]
+            if len(buf) > 4096:             # no line ends at all: wrong speed?
+                del buf[:-256]
 
 
 SERIALS = {}        # name -> SerialInstrument
@@ -1630,6 +1789,9 @@ def main():
             log.error("%s", e)
     ALIASES.update({k: v for k, v in state.aliases().items() if k not in SERIALS})
     for s in SERIALS.values():
+        if s.mode == "listen":
+            s.start_listener()
+            continue
         try:
             with s.lock:
                 s.open()

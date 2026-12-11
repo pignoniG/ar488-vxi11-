@@ -31,6 +31,7 @@ TCPIP::<pi-ip>::k2000::INSTR         # any instrument by an alias set on the web
 | `tests/hw_tests.py` | tests against the bench instruments (parallel use, FIFO, locks, binary, speed) |
 | `tests/jobs_selftest.py` | jobs and their web API without hardware: runs, resume after restart, schedules, retries |
 | `tests/security_selftest.py` | login lockout, Host/Origin checks, login-only pages, address allowlist |
+| `tests/listen_selftest.py` | listen mode for RS-232 devices that send readings by themselves, on a pseudo-terminal |
 | `tests/series_selftest.py` | the results plots' data: columns, intervals, block means, growing and rewritten files |
 | `tests/srq_selftest.py` | SRQ events with a simulated bus: interrupt channel, autopoll status byte, several links |
 | `docs/firmware.md` | AR488 firmware: the patches, build, flash, restore, adapter details |
@@ -101,6 +102,7 @@ web page (Settings → Add an RS-232 instrument). There, *Find settings* tries
 | name | instrument | port | settings |
 |---|---|---|---|
 | `asrl0` (alias `k2000`) | Keithley 2000 | Prolific PL2303 cable, `/dev/serial/by-id/usb-Prolific_Technology_Inc._USB-Serial_Controller_CDCIj137C01-if00-port0` | 19200 8N1, sends LF, replies end in CR |
+| `temps` | 4 × DS18B20 temperature sensors (Arduino-type box, CH340) | `/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0` | 9600 8N1, **listen mode**: prints `t1=+18.25` … `t4=…`, one line every 1.1 s, so each sensor every 4.3 s, in 0.05 °C steps |
 
 * **Messages are lines.** The configured line end is appended to every write
   (replacing any CR/LF the client sent), and a read returns one reply line
@@ -119,6 +121,26 @@ web page (Settings → Add an RS-232 instrument). There, *Find settings* tries
 * Measured on the Keithley 2000 at 19200 baud: `:FETCH?` 24 ms, `*IDN?`
   about 50 ms. Binary replies containing CR or LF bytes would be split, since
   replies are lines.
+* **Listen mode** (`mode = "listen"`) is for devices that print readings by
+  themselves and take no queries, like the DS18B20 box. A thread reads the port
+  all the time and keeps the latest value of each `key=value` (or `key: value`)
+  line; a line that is just a number is stored as `value`. The gateway answers:
+
+  | query | reply |
+  |---|---|
+  | `READ?` (also `FETCH?`, `MEAS?`, `DATA?`) | all values, keys in natural order: `+18.60,+18.65,+18.65,+19.00` |
+  | `T1?` (any key, any case) | that value |
+  | `KEYS?` | `t1,t2,t3,t4` |
+  | `AGE?`, `T1:AGE?` | seconds since each value / that value was received |
+  | `LINE?` | the last line received, as it came |
+  | `*IDN?` | `AR488-VXI11,temps listener,0,<description>` |
+
+  A value not updated for `stale_s` seconds (default 30, 0 = never) reads as
+  `9.91E37`, SCPI's not-a-number, so a logger never records a stale value as
+  real. An unknown query gets a reply starting `ERROR: unknown query`; anything
+  that isn't a query is sent to the device. Serial poll isn't supported. The
+  Dashboard shows the latest values. `tests/listen_selftest.py` tests it on a
+  pseudo-terminal.
 * The Keithley 2000 has one active interface. While it's set to RS-232, `gpib0,16`
   doesn't answer: point the `k2000` alias at whichever one is active
   (Instruments page).
@@ -492,7 +514,7 @@ seconds, 0 means none):
 | `POST /api/settings` | change settings: `{"server": {"fifo_hold_s", "log_level"}, "interface": {"gpib0": {"port", "baud", "ifc_on_open", "no_eoi", "no_eoi_tmo_ms", "auto_no_eoi"}}}`; any subset. Port and speed need a reopen |
 | `POST /api/settings/reset` | `{"section": "server"}` or a bus or RS-232 name: back to the config file's values |
 | `POST /api/adapter` | `{"bus": "gpib1", "action": "reopen"}`; also `ifc` (pulse IFC) and `store_name` (store the bus name in the adapter's EEPROM). RS-232 instruments: `reopen` |
-| `POST /api/serial/save` | add or change an RS-232 instrument: `name` plus any of `port`, `baud`, `data_bits`, `parity`, `stop_bits`, `flow`, `write_termination`, `read_termination`, `stb_query`, `trigger_cmd`, `local_cmd`, `remote_cmd`, `clear_cmd`, `description` |
+| `POST /api/serial/save` | add or change an RS-232 instrument: `name` plus any of `port`, `baud`, `data_bits`, `parity`, `stop_bits`, `flow`, `write_termination`, `read_termination`, `stb_query`, `trigger_cmd`, `local_cmd`, `remote_cmd`, `clear_cmd`, `description`, `mode` (`query` or `listen`), `stale_s` |
 | `POST /api/serial/delete` | `{"name": "..."}` |
 | `POST /api/serial/probe` | `{"port": "/dev/...", "query": "*IDN?"}`: send the query at the common speeds and terminators (8N1) and report the settings that get an answer. Wrong speeds may make the instrument log framing errors |
 | `GET /api/export` | download aliases, notes, settings changes and job definitions as a JSON file |

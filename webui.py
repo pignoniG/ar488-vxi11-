@@ -468,7 +468,7 @@ def inst_info(key, holders, aliases_by_key):
 
 
 def serial_status(holders, aliases_by_key):
-    out = []
+    out, now = [], time.time()
     for name, si in sorted(GW.SERIALS.items()):
         out.append({**inst_info(name, holders, aliases_by_key),
                     "name": name, "state": "ready" if si.ser is not None else "not connected",
@@ -477,7 +477,10 @@ def serial_status(holders, aliases_by_key):
                     "origin": "web" if name in STATE.data["serial"] else "config file",
                     "opens": si.opens, "serial_errors": si.serial_errors,
                     "last_error": si.last_error, "busy": si.lock.locked(),
-                    "stb": bool(si.stb_query)})
+                    "stb": bool(si.stb_query), "mode": si.mode,
+                    "values": {k: [si.value_text(k, now), round(now - si.values[k][1], 1)]
+                               for k in si.keys()} if si.mode == "listen" else None,
+                    "lines": si.lines})
     return out
 
 
@@ -687,6 +690,7 @@ def serial_save(body):
         with STATE.lock:
             STATE.data["serial"][name] = {k: v for k, v in new.items() if k != "name"}
             STATE.save()
+        si.start_listener()
         log.info("RS-232 instrument %s added: %s %s", name, si.port, si.settings_text)
         return f"{name} added"
     merged = {"name": name, **si.config(), **cfg}
@@ -703,6 +707,7 @@ def serial_save(body):
         else:
             STATE.data["overrides"].setdefault("serial", {}).setdefault(name, {}).update(cfg)
         STATE.save()
+    si.start_listener()
     log.info("RS-232 instrument %s changed: %s %s", name, si.port, si.settings_text)
     return f"{name} saved; the port reopens on the next access"
 
@@ -714,6 +719,7 @@ def serial_delete(name):
     if name not in STATE.data["serial"]:
         raise ValueError(f"{name} is defined in the config file; remove it there")
     with si.lock:
+        si.retired = True
         si.close()
     del GW.SERIALS[name]
     with STATE.lock:

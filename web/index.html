@@ -270,10 +270,17 @@ function busCard(b) {
    <div class="mut" style="margin:2px 0 8px">${esc(short(b.port)) || "no port"} · ${esc(ver(b.version))} · ${b.baud || "?"} baud${b.eot_esc ? " · escaped EOT" : ""}</div>${rows}
    ${b.last_error ? `<div class="mut" style="margin-top:6px">last error: ${esc(b.last_error)}</div>` : ""}</div>`;
 }
+function listenVals(i) {
+  if (i.mode !== "listen") return "";
+  const ks = Object.keys(i.values || {});
+  if (!ks.length) return `<div class="mut">${i.lines ? "no key=value lines yet" : "no data received yet"}</div>`;
+  return `<div class="sub" style="margin-top:2px">${ks.map(k => { const [v, age] = i.values[k]; const stale = v === "9.91E37";
+    return `<span title="${age} s ago" style="margin-right:10px${stale ? ";color:var(--bad)" : ""}">${esc(k)} <b style="font-weight:500">${stale ? "old" : esc(v)}</b></span>`; }).join("")}</div>`;
+}
 function serialCard() {
   const L = S.serial || []; if (!L.length) return "";
   return `<div class="card"><div class="bar" style="justify-content:space-between"><h2 style="margin:0">RS-232</h2><span class="pill">${L.length} instrument${L.length === 1 ? "" : "s"}</span></div>
-   ${L.map(i => `<div class="row" style="align-items:flex-start"><span><b style="font-weight:500">${esc(i.name)}</b>${i.aliases.length ? " · " + esc(i.aliases.join(", ")) : ""}${i.idn ? `<div class="mut">${esc(i.idn.split(",").slice(0,2).join(" "))}</div>` : ""}<div class="mut">${esc(short(i.port))} · ${esc(i.settings)}</div></span>
+   ${L.map(i => `<div class="row" style="align-items:flex-start"><span><b style="font-weight:500">${esc(i.name)}</b>${i.aliases.length ? " · " + esc(i.aliases.join(", ")) : ""}${i.idn ? `<div class="mut">${esc(i.idn.split(",").slice(0,2).join(" "))}</div>` : ""}<div class="mut">${esc(short(i.port))} · ${esc(i.settings)}${i.mode === "listen" ? " · listen" : ""}</div>${listenVals(i)}</span>
      <span class="bar" style="gap:4px;justify-content:flex-end"><span class="pill ${i.state === "ready" ? (i.serial_errors ? "warn" : "ok") : "bad"}">${i.state === "ready" ? "ready" : i.present ? "not open" : "unplugged"}</span>${i.locked_by ? `<span class="pill acc">locked ${esc(i.locked_by)}</span>` : ""}${i.waiting ? `<span class="pill acc">queue ${i.waiting}</span>` : ""}
      <span class="mut">${i.rate ? i.rate + " op/s" : (i.last ? ago(i.last) : "idle")}</span></span></div>`).join("")}</div>`;
 }
@@ -1532,6 +1539,8 @@ function serialForm(c, isNew, dis) {
     <label class="f">Flow control${sel("flow", c.flow || "none", [["none","none"],["xonxoff","XON/XOFF"],["rtscts","RTS/CTS"],["dsrdtr","DSR/DTR"]])}</label>
     <label class="f">Line end sent${sel("write_termination", c.write_termination || "lf", [["lf","LF"],["cr","CR"],["crlf","CR LF"],["lfcr","LF CR"]])}</label>
     <label class="f">Line end of replies${sel("read_termination", c.read_termination || "auto", [["auto","CR or LF (auto)"],["lf","LF"],["cr","CR"],["crlf","CR LF"],["lfcr","LF CR"]])}</label>
+    <label class="f">Mode${sel("mode", c.mode || "query", [["query","query: commands and replies"],["listen","listen: device sends readings by itself"]])}</label>
+    <label class="f">Listen: reading is old after (s)<input id="r-${id}-stale_s" type="number" min="0" step="any" value="${c.stale_s ?? 30}" title="In listen mode a value not updated for this long reads as 9.91E37. 0: never" ${dis}></label>
     <label class="f">Status byte query${inp("stb_query", c.stb_query, "*STB?  (none: no serial poll)")}</label>
     <label class="f">Trigger command${inp("trigger_cmd", isNew ? "*TRG" : c.trigger_cmd, "*TRG")}</label>
     <label class="f">Go to local${inp("local_cmd", c.local_cmd, ":SYST:LOC")}</label>
@@ -1541,7 +1550,8 @@ function serialForm(c, isNew, dis) {
     ${!isNew && c.overridden.length ? `<div class="mut" style="margin-top:6px">Changed here: ${c.overridden.join(", ")}</div>` : ""}
     <div class="bar" style="margin-top:10px"><button class="pri" onclick="saveSerial('${id}')" ${dis}>${isNew ? "Add" : "Save"}</button><button onclick="probeSerial('${id}')" ${dis}>Find settings</button>
     ${!isNew && c.origin === "web" ? `<button class="danger" onclick="delSerial('${id}')" ${dis}>Delete</button>` : ""}${!isNew && c.overridden.length ? `<button onclick="resetOv('${id}')" ${dis}>Use config file values</button>` : ""}
-    <span class="mut">${isNew ? "" : c.origin === "web" ? "Added on this page. " : "From the config file. "}Find settings sends *IDN? at common speeds (8N1); the instrument may log errors for the wrong ones.</span></div></div>`;
+    <span class="mut">${isNew ? "" : c.origin === "web" ? "Added on this page. " : "From the config file. "}Find settings sends *IDN? at common speeds (8N1); the instrument may log errors for the wrong ones.
+    Listen mode: the gateway keeps the latest "key=value" line of each key and answers READ? (all), &lt;key&gt;? (one), KEYS?, AGE? and LINE?.</span></div></div>`;
 }
 async function saveSerial(id) {
   const v = k => $(`#r-${id}-${k}`).value;
@@ -1550,7 +1560,8 @@ async function saveSerial(id) {
   if (!v("port").startsWith("/dev/")) { toast("Pick a port first", true); return; }
   const body = {name, port:v("port").trim(), baud:+v("baud"), data_bits:+v("data_bits"), parity:v("parity"), stop_bits:+v("stop_bits"),
     flow:v("flow"), write_termination:v("write_termination"), read_termination:v("read_termination"), stb_query:v("stb_query"),
-    trigger_cmd:v("trigger_cmd"), local_cmd:v("local_cmd"), remote_cmd:v("remote_cmd"), clear_cmd:v("clear_cmd"), description:v("description")};
+    trigger_cmd:v("trigger_cmd"), local_cmd:v("local_cmd"), remote_cmd:v("remote_cmd"), clear_cmd:v("clear_cmd"), description:v("description"),
+    mode:v("mode"), stale_s:+v("stale_s") || 0};
   if (await act(() => api("/api/serial/save", body), r => r.message)) { await refresh(); route(); }
 }
 async function probeSerial(id) {
