@@ -82,7 +82,27 @@ a.pill{text-decoration:none}
 #toast div span{flex:1}
 .menu{display:none}
 @media (max-width:760px){.app{grid-template-columns:1fr}nav{position:static;height:auto;border-right:0;border-bottom:.5px solid var(--line);display:none}
-nav.open{display:block}.menu{display:inline-block}main{padding:14px 16px 60px}}
+nav.open{display:block}.menu{display:inline-block}main{padding:10px 16px 60px}
+/* phones: 16 px fields (iOS zooms into anything smaller), finger-sized buttons */
+input,select,textarea,input.mono,textarea.mono{font-size:16px!important}
+input,select{min-height:38px;max-width:100%}label.f{max-width:100%;min-width:0}label.f select{width:100%}input[type=checkbox]{min-height:0;width:20px;height:20px}
+button,.btn{font-size:14px;padding:8px 14px;min-height:38px}button.sm{font-size:13px;padding:6px 11px;min-height:34px}
+.top{gap:4px 10px;margin-bottom:10px}.top h1{font-size:18px}#topbar{gap:4px 6px;font-size:12px}#topbar .tinfo{flex-basis:100%;order:3;font-size:11.5px}
+.card{padding:10px 12px}
+/* tables become cards: one per row, each cell with its column's name */
+table.rt,table.rt tbody,table.rt tr,table.rt td{display:block;width:auto}
+table.rt thead{display:none}table.rt{min-width:0!important}
+table.rt tr{border:.5px solid var(--line);border-radius:10px;padding:6px 10px;margin:8px 0;background:var(--card)}
+table.rt td{border:0;padding:3px 0;display:flex;gap:10px;align-items:baseline;min-width:0;word-break:break-word}
+table.rt td[data-label]:not([data-label=""])::before{content:attr(data-label);flex:none;width:78px;color:var(--mut);font-size:12px}
+table.rt td:first-child{font-weight:500;font-size:15px}table.rt td:first-child::before{display:none!important}
+table.rt td:empty{display:none}table.rt td .bar{justify-content:flex-start!important}
+table.rt tr.sel,table.rt tr[style*=background]{box-shadow:0 0 0 1.5px var(--acc)}
+.cgrid{grid-template-columns:1fr 1fr!important}.cgrid label:first-child{grid-column:1/-1}
+/* results */
+canvas{height:240px}.anstats{grid-template-columns:repeat(3,1fr);gap:4px}.anstats .stat{padding:4px 8px}.anstats .stat b{font-size:14px}
+.anst{font-size:12px}.anst td,.anst th{padding:4px 5px}
+#toast{left:16px;right:16px;max-width:none}}
 </style>
 </head>
 <body>
@@ -250,6 +270,14 @@ const authPill = () => S.auth.logged_in ? `<a class="pill ok" href="#settings" t
   : `<a class="pill warn" href="#settings" title="Changes need the password">Read-only · Set a password</a>`;
 const needLogin = () => canEdit() ? "" : `<div class="card needlogin" style="margin-bottom:12px"><span class="sub">${S && S.auth.has_password ? "Read-only. <a href='#settings' onclick='loginHere();return false'>Log in</a> to make changes." : "Read-only. <a href='#settings'>Set a password</a> to enable changes."}</span></div>`;
 
+/* phones show table.rt rows as cards: give each cell its column's name */
+function labelTables(root) {
+  for (const t of (root || document).querySelectorAll("table.rt")) {
+    const names = [...t.querySelectorAll("thead th")].map(th => th.textContent.trim());
+    for (const tr of t.querySelectorAll("tbody tr")) [...tr.children].forEach((td, i) => { if (td.dataset.label === undefined) td.dataset.label = names[i] || ""; });
+  }
+}
+new MutationObserver(() => labelTables()).observe(document.body, {childList:true, subtree:true});
 async function refresh() {
   const wasLocked = !!(S && S.login_required);
   try { S = await api("/api/status"); LASTOK = Date.now() / 1000; $("#page").classList.remove("stale"); }
@@ -260,7 +288,7 @@ async function refresh() {
   if (wasLocked) route();
   const n = allInst().length;
   const pl = (k, one, many) => `${k} ${k === 1 ? one : many}`;
-  $("#topbar").innerHTML = `<span class="pill ok">Running</span><span class="mut">up ${dur(S.now - S.started)} · ${pl(S.buses.length, "bus", "buses")} · ${pl(n, "instrument", "instruments")} · ${pl(S.clients.length, "client", "clients")}</span>${authPill()}`;
+  $("#topbar").innerHTML = `<span class="pill ok">Running</span><span class="mut tinfo">up ${dur(S.now - S.started)} · ${pl(S.buses.length, "bus", "buses")} · ${pl(n, "instrument", "instruments")} · ${pl(S.clients.length, "client", "clients")}</span>${authPill()}`;
   if (LIVE_PAGES[CUR] && PAGES_RENDER[CUR].live) PAGES_RENDER[CUR].live();
 }
 
@@ -316,7 +344,7 @@ async function scan() {
 PAGES_RENDER.instruments = {
   render() {
     $("#page").innerHTML = needLogin() + `<div class="bar" style="justify-content:space-between;margin-bottom:12px"><span class="sub">Aliases work in VISA strings: <span class="mono">TCPIP::${esc(S ? S.host : "gpibpi")}::<i>alias</i>::INSTR</span></span><button onclick="scan()">Scan buses</button></div>
-     <div class="card tw"><table><thead><tr><th>Resource</th><th>Alias</th><th>Identity</th><th>Activity</th><th></th></tr></thead><tbody id="itab"></tbody></table></div>
+     <div class="card tw"><table class="rt"><thead><tr><th>Resource</th><th>Alias</th><th>Identity</th><th>Activity</th><th></th></tr></thead><tbody id="itab"></tbody></table></div>
      <div class="card hide" id="iedit" style="margin-top:12px"></div><div class="card" id="isnip" style="margin-top:12px"><h2>Connecting</h2><div class="sub">Pick an instrument to see its VISA resource and a PyVISA example.</div></div>`;
     this.live();
   },
@@ -371,11 +399,11 @@ let HIST = [], HPOS = 0, HEX = false;
 PAGES_RENDER.console = {
   render(arg) {
     const opts = [`<option value="inst0">inst0 (the gateway)</option>`].concat(allInst().map(i => `<option value="${esc(i.key)}">${esc(i.key)}${i.aliases.length ? " · " + esc(i.aliases[0]) : ""}${i.idn ? " · " + esc(i.idn.slice(0,30)) : ""}</option>`));
-    $("#page").innerHTML = needLogin() + `<div class="card"><div class="form" style="grid-template-columns:minmax(200px,1fr) 120px auto">
+    $("#page").innerHTML = needLogin() + `<div class="card"><div class="form cgrid" style="grid-template-columns:minmax(200px,1fr) 120px auto">
       <label class="f">Instrument<select id="c-res">${opts.join("")}</select></label>
       <label class="f">Timeout (ms)<input id="c-tmo" type="number" value="3000" min="100" max="120000" step="100"></label>
       <label class="f" style="flex-direction:row;align-items:center;gap:6px;padding-bottom:6px"><input type="checkbox" id="c-nl" checked>append \\n</label></div>
-      <div class="bar" style="margin-top:10px"><input id="c-cmd" class="mono" style="flex:1;min-width:200px" placeholder="*IDN?" autocomplete="off"><button class="pri" onclick="cio('query')">Query</button><button onclick="cio('write')">Write</button><button onclick="cio('read')">Read</button></div>
+      <div class="bar" style="margin-top:10px"><input id="c-cmd" class="mono" style="flex:1;min-width:160px" placeholder="*IDN?" autocomplete="off"><button class="pri" onclick="cio('query')">Query</button><button onclick="cio('write')">Write</button><button onclick="cio('read')">Read</button></div>
       <div class="bar" style="margin-top:8px"><button class="sm" onclick="cio('stb')">Serial poll</button><button class="sm" onclick="cio('clear')">Device clear</button><button class="sm" onclick="cio('trigger')">Trigger</button><button class="sm" onclick="cio('local')">Go to local</button>
       <span style="flex:1"></span><label class="mut"><input type="checkbox" id="c-hex" ${HEX ? "checked" : ""} onchange="HEX=this.checked;drawCon()"> hex</label><button class="sm" onclick="CONLOG=[];drawCon()">Clear log</button></div>
       <div class="mut" style="margin-top:6px">Enter = query · Shift+Enter = write · ↑ ↓ = history · escapes \\n \\r \\t \\xHH. Goes through the same queue and locks as every other client.</div></div>
@@ -469,7 +497,7 @@ async function jobTab(t) {
   ["jobs", "scripts"].forEach(k => $("#jt-" + k).classList.toggle("on", k === t));
   if (t === "scripts") return renderScripts();
   $("#jpage").innerHTML = `<div class="card tw"><div class="bar" style="justify-content:space-between;margin-bottom:6px"><h2 style="margin:0">Jobs</h2><button onclick="editJob()">New job</button></div>
-    <table><thead><tr><th>Name</th><th>What</th><th>Schedule</th><th>Status</th><th>Current run</th><th></th></tr></thead><tbody id="jtab"></tbody></table><div class="mut" id="jfoot" style="margin-top:6px"></div></div>
+    <table class="rt"><thead><tr><th>Name</th><th>What</th><th>Schedule</th><th>Status</th><th>Current run</th><th></th></tr></thead><tbody id="jtab"></tbody></table><div class="mut" id="jfoot" style="margin-top:6px"></div></div>
     <div class="card hide" id="jedit" style="margin-top:12px"></div>
     <div class="card" id="jres" style="margin-top:12px"></div>`;
   try { SCRIPTS = (await api("/api/scripts")).scripts; } catch (e) {}
@@ -506,12 +534,12 @@ async function editJob(id) {
   const j = JOBS.find(x => x.id === id) || {kind:"logger", name:"", resource:(allInst()[0] || {}).key || "", setup:"", query:"", interval_s:1, timeout_s:5,
     script:(SCRIPTS[0] || {}).ref || "", params:{}, start_at:0, stop_at:0, repeat_s:0, stop_after_s:0, on_boot:"resume", on_error:"retry", retry_delay_s:30, max_retries:10, notes:""};
   const el = $("#jedit"); el.classList.remove("hide");
-  const opts = allInst().map(i => `<option value="${esc(i.aliases[0] || i.key)}">${esc(i.key)}${i.aliases.length ? " · " + esc(i.aliases[0]) : ""}</option>`).join("");
+  const opts = allInst().map(i => `<option value="${esc(i.aliases[0] || i.key)}"${(i.aliases[0] || i.key) === j.resource || i.key === j.resource ? " selected" : ""}>${esc(i.aliases[0] || i.key)}${i.aliases.length ? " · " + esc(i.key) : ""}</option>`).join("");
   el.innerHTML = `<h2>${id ? "Edit job" : "New job"}</h2>
    <div class="form"><label class="f">Name<input id="j-name" value="${esc(j.name)}" placeholder="Reference drift"></label>
    <label class="f">Type<select id="j-kind" onchange="jobKind()"><option value="logger"${j.kind === "logger" ? " selected" : ""}>Query logger</option><option value="script"${j.kind === "script" ? " selected" : ""}>Script or procedure</option></select></label></div>
    <div id="j-logger" style="margin-top:10px"><div class="form">
-    <label class="f">Instrument<input id="j-res" list="j-list" value="${esc(j.resource || "")}"><datalist id="j-list">${opts}</datalist></label>
+    <label class="f">Instrument<select id="j-res">${j.resource && !allInst().some(i => (i.aliases[0] || i.key) === j.resource) ? `<option value="${esc(j.resource)}">${esc(j.resource)}</option>` : ""}${opts}</select></label>
     <label class="f">Setup, sent at each start<input id="j-setup" class="mono" value="${esc(j.setup || "")}" placeholder=":SENS:FUNC 'VOLT:DC'"></label>
     <label class="f">Query, every interval<input id="j-query" class="mono" value="${esc(j.query || "")}" placeholder=":FETCH?"></label>
     <label class="f">Columns for the numbers of a reply<input id="j-cols" class="mono" value="${esc(j.columns || "")}" placeholder="value  (or e.g. t1, t2, t3, t4)"></label>
@@ -1157,22 +1185,24 @@ function plot(c, S, o) {           // S: [{xs, ys}], one colour each
   if (o.logy) { lo = Math.floor(lo * 4) / 4 - .05; hi = Math.ceil(hi * 4) / 4 + .05; }
   else { const pad = (hi - lo) * 0.08; if (!o.bars) lo -= pad; hi += pad; }
   if (o.logx) { x0 -= .05; x1 += .05; }
-  const L = 74, R = 12, T = 8, B = 22;
-  const X = x => L + (x - x0) / (x1 - x0) * (W - L - R), Y = v => T + (hi - v) / (hi - lo) * (H - T - B);
-  // y grid
-  g.textAlign = "right";
+  const R = 12, T = 8, B = 22;
   const ylab = v => { if (o.logy) { const a = 10 ** v; return Number.isInteger(v) ? a.toExponential(0) : a < 1e-3 || a >= 1e5 ? a.toExponential(1) : a.toPrecision(2); } const dd = Math.max(0, Math.min(9, 1 - Math.floor(Math.log10((hi - lo) / 4))));
     const a = Math.abs(v); return a !== 0 && (a < 1e-4 || a >= 1e7) ? v.toExponential(3) : v.toFixed(dd); };
   const yt = o.logy ? decades(lo, hi) : [0, 1, 2, 3, 4].map(k => lo + (hi - lo) * k / 4);
+  const L = Math.max(36, Math.ceil(Math.max(...yt.map(v => g.measureText(ylab(v)).width))) + 12);   // as wide as the labels need
+  const X = x => L + (x - x0) / (x1 - x0) * (W - L - R), Y = v => T + (hi - v) / (hi - lo) * (H - T - B);
+  g.textAlign = "right";
   for (const v of yt) { const y = Y(v); g.beginPath(); g.moveTo(L, y + .5); g.lineTo(W - R, y + .5); g.stroke(); g.fillText(ylab(v), L - 6, y + 4); }
   // x labels
   g.textAlign = "center";
   const span = x1 - x0, xl = x => o.time ? (span > 172800 ? new Date(x * 1000).toLocaleDateString([], {month:"short", day:"numeric"}) + " " : "")
     + new Date(x * 1000).toLocaleTimeString([], {hour12:false, hour:"2-digit", minute:"2-digit", second:span < 1200 ? "2-digit" : undefined})
     : o.logx ? (10 ** x < 1e4 ? +(10 ** x).toPrecision(3) : (10 ** x).toExponential(0)) + (o.xunit ? " " + o.xunit : "") : fmt(x);
-  const xt = o.logx ? decades(x0, x1) : [0, 1, 2, 3, 4].map(k => x0 + span * k / 4);
-  for (const x of xt) { if (o.logx) { g.beginPath(); g.moveTo(X(x) + .5, T); g.lineTo(X(x) + .5, H - B); g.stroke(); }
-    g.fillText(xl(x), Math.min(Math.max(X(x), L + 24), W - 34), H - 6); }
+  const nx = W - L - R < 420 ? 2 : 4;          // narrow (phone): 3 labels, else 5
+  const xt = o.logx ? decades(x0, x1) : Array.from({length:nx + 1}, (_, k) => x0 + span * k / nx);
+  xt.forEach((x, k) => { if (o.logx) { g.beginPath(); g.moveTo(X(x) + .5, T); g.lineTo(X(x) + .5, H - B); g.stroke(); }
+    const t = xl(x), w = g.measureText(t).width, px = X(x);
+    g.fillText(t, Math.min(Math.max(px, L + w / 2), W - R - w / 2), H - 6); });
   S.forEach(({xs, ys}, k) => {
     const col = pal[k % pal.length]; let n = 0; for (let i = 0; i < ys.length; i++) if (isFinite(ys[i]) && isFinite(xs[i])) n++;
     g.strokeStyle = col; g.fillStyle = col; g.lineWidth = 1.5; g.globalAlpha = o.bars && S.length > 1 ? .55 : 1;
@@ -1450,7 +1480,7 @@ window.addEventListener("resize", () => { if (CUR !== "jobs") return; clearTimeo
 async function renderScripts() {
   try { const d = await api("/api/scripts"); SCRIPTS = d.scripts; } catch (e) {}
   $("#jpage").innerHTML = `<div class="card tw"><div class="bar" style="justify-content:space-between;margin-bottom:6px"><h2 style="margin:0">Scripts</h2><button onclick="editScript()">New script</button></div>
-    <table><thead><tr><th>Name</th><th>Kind</th><th>Size</th><th>Changed</th><th></th></tr></thead><tbody>${SCRIPTS.map(s => `<tr><td class="mono">${esc(s.name)}</td><td>${s.builtin ? "built in" : "yours"}</td><td>${kb(s.bytes)}</td><td class="mut">${ago(s.mtime)}</td>
+    <table class="rt"><thead><tr><th>Name</th><th>Kind</th><th>Size</th><th>Changed</th><th></th></tr></thead><tbody>${SCRIPTS.map(s => `<tr><td class="mono">${esc(s.name)}</td><td>${s.builtin ? "built in" : "yours"}</td><td>${kb(s.bytes)}</td><td class="mut">${ago(s.mtime)}</td>
       <td><div class="bar" style="gap:4px;justify-content:flex-end"><button class="sm" onclick="editScript('${esc(s.ref)}')">${s.builtin ? "View" : "Edit"}</button>${s.builtin ? `<button class="sm" onclick="editScript('${esc(s.ref)}', true)">Copy</button>` : `<button class="sm danger" onclick="delScript('${esc(s.ref)}')">Delete</button>`}</div></td></tr>`).join("")}</tbody></table>
     <div class="mut" style="margin-top:8px">A script is a pymeasure Procedure (its parameters become the job's form, its results go into data.csv) or a plain Python script using the <span class="mono">gwjob</span> helpers. Instruments are reached through this gateway: <span class="mono">gwjob.resource("k2000")</span> gives <span class="mono">TCPIP::127.0.0.1::k2000::INSTR</span>. Scripts run as the gateway's user with full access to this Pi, so only people with the password can add them.</div></div>
     <div class="card hide" id="sedit" style="margin-top:12px"></div>`;
@@ -1544,7 +1574,7 @@ function drawTrace() {
 
 /* ---------------- clients ---------------- */
 PAGES_RENDER.clients = {
-  render() { $("#page").innerHTML = needLogin() + `<div class="card tw"><table><thead><tr><th>Client</th><th>Instruments</th><th>Connected</th><th>Last activity</th><th>Calls</th><th></th></tr></thead><tbody id="cltab"></tbody></table></div>
+  render() { $("#page").innerHTML = needLogin() + `<div class="card tw"><table class="rt"><thead><tr><th>Client</th><th>Instruments</th><th>Connected</th><th>Last activity</th><th>Calls</th><th></th></tr></thead><tbody id="cltab"></tbody></table></div>
     <div class="mut" style="margin-top:8px">Disconnecting a client releases its locks and its place in the instrument queues. Its program sees a connection error.</div>`; this.live(); },
   live() { if (!S) return; $("#cltab").innerHTML = S.clients.map(c => `<tr><td>${esc(c.ip)}${c.port ? `<span class="mut">:${c.port}</span>` : ""}</td>
     <td>${c.links.map(l => `<span class="mono">${esc(l.device)}</span>${l.locked ? ' <span class="pill acc">locked</span>' : ""}${l.srq ? ' <span class="pill acc">SRQ</span>' : ""}`).join("<br>") || '<span class="mut">none</span>'}</td>
@@ -1584,7 +1614,7 @@ PAGES_RENDER.settings = {
       <datalist id="r-ports">${ports.filter(p => p.kind === "id").map(p => `<option value="${esc(p.path)}">${esc(p.name)}${p.used_by ? " · " + esc(p.used_by) : " · free"}</option>`).join("")}</datalist>
       <div id="st-rs"></div>${cfg.serial.map(c => serialForm(c, false, dis)).join("")}
       <div id="st-rsnew"></div>${serialForm({}, true, dis)}
-      <div class="card" id="st-ports" style="margin-top:12px"><h2>Serial ports</h2><div class="tw"><table><thead><tr><th>Port</th><th>Device</th><th>Used by</th></tr></thead><tbody>
+      <div class="card" id="st-ports" style="margin-top:12px"><h2>Serial ports</h2><div class="tw"><table class="rt"><thead><tr><th>Port</th><th>Device</th><th>Used by</th></tr></thead><tbody>
       ${ports.map(p => `<tr><td class="mono" style="word-break:break-all">${esc(p.path)}</td><td class="mono">${esc(p.dev)}</td><td>${esc(p.used_by) || '<span class="mut">free</span>'}</td></tr>`).join("") || '<tr><td colspan="3" class="mut">No USB serial ports</td></tr>'}</tbody></table></div>
       <div class="mut" style="margin-top:6px">Use the by-id name for RS-232 instruments: it follows the cable to any USB socket. Ports used by RS-232 instruments are never probed for AR488 adapters.</div></div>
       <div class="card" id="st-backup" style="margin-top:12px"><h2>Backup</h2><div class="sub" style="margin-bottom:8px">Aliases, instrument notes, settings changed here and job definitions (not their results or scripts). The password isn't included.</div>
