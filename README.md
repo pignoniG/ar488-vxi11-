@@ -103,7 +103,7 @@ web page (Settings → Add an RS-232 instrument). There, *Find settings* tries
 | name | instrument | port | settings |
 |---|---|---|---|
 | `asrl0` (alias `k2000`) | Keithley 2000 | Prolific PL2303 cable, `/dev/serial/by-id/usb-Prolific_Technology_Inc._USB-Serial_Controller_CDCIj137C01-if00-port0` | 19200 8N1, sends LF, replies end in CR |
-| `temps` | 4 × DS18B20 temperature sensors (Arduino-type box, CH340) | `/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0` | 9600 8N1, **listen mode**: prints `t1=+18.25` … `t4=…`, one line every 1.1 s, so each sensor every 4.3 s, in 0.05 °C steps |
+| `temps` | 4 × DS18B20 temperature sensors (Arduino-type box, CH340) | USB socket 1.4.1: `/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.4.1:1.0-port0` | 9600 8N1, **listen mode**: prints `t1=+18.25` … `t4=…`, one line every 1.1 s, so each sensor every 4.3 s, in 0.05 °C steps |
 
 * **Messages are lines.** The configured line end is appended to every write
   (replacing any CR/LF the client sent), and a read returns one reply line
@@ -115,7 +115,12 @@ web page (Settings → Add an RS-232 instrument). There, *Find settings* tries
   flushes the buffers and sends `clear_cmd` if set. Operations with no command
   configured return "not supported".
 * Use the `/dev/serial/by-id/...` port name: it identifies the cable by its USB
-  serial number, so any USB socket works. These ports are never probed for
+  serial number, so any USB socket works. **Except for adapters without a serial
+  number** (most CH340s): their by-id name is only the product string, which
+  several adapters can share, and the link then points at whichever came up
+  last. After a reboot the `temps` box got `gpib2`'s CH340 that way. Use the
+  `/dev/serial/by-path/...` name of the USB socket for those, and keep them in
+  that socket. These ports are never probed for
   AR488 adapters (probing sends `++ver` at 500000/115200 baud, which an
   instrument would log as framing errors).
 * The port stays open; unplug/replug recovers on the next access.
@@ -295,6 +300,18 @@ results:
   `hp3456a - hp3456` (two meters reading together), `hp3456 / 0.1` (current
   through a 0.1 Ω shunt), `pt100(value)`. `lag(x, s)` is x as it was s seconds
   earlier (a thermal lag).
+  - Across several values at each point, skipping missing ones: `avg`, `sum`,
+    `min`, `max`, `spread` (largest − smallest), `std`, `median`, e.g.
+    `avg(t1, t2, t3, t4)` or `spread(t1, t2, t3, t4)` for the DS18B20 box. With
+    one argument they work over the whole interval instead: `avg(x)` (= `mean(x)`),
+    `sum(x)`, `min(x)`, `max(x)`, `spread(x)` (peak to peak), `std(x)`, `median(x)`.
+  - Over time: `diff(x)` (change from the previous point), `deriv(x)` (rate per
+    second; `deriv(x, 3600)` per hour; not across gaps), `detrend(x)` (x minus its
+    straight-line fit over time). Also `round(x, n)`.
+  - The **ƒ** button next to each formula lists the run's columns, other data's
+    columns and every function with what it does (with a search box), and inserts
+    the one picked at the cursor, around the selected text if any. The help (?)
+    has the same list.
 - **Other data:** *Add data* brings in another job's readings (the runs at the
   same time, or one run), a past run of this job, or an imported CSV file, under
   a short name; formulas use it as `name.column`. It is lined up with the run by

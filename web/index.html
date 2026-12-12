@@ -57,6 +57,10 @@ label.f{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--su
 canvas{width:100%;height:280px;display:block}
 .anp{margin-top:14px;padding-top:10px;border-top:.5px solid var(--line)}.srcchip{display:inline-flex;gap:6px;align-items:center;border:1px solid var(--line);border-radius:6px;padding:2px 4px 2px 8px;font-size:13px}
 .ansrc{margin:4px 0 8px}
+.fnpop{position:absolute;z-index:30;width:min(420px,calc(100vw - 32px));max-height:min(420px,60vh);overflow:auto;background:var(--card);border:1px solid var(--line2);border-radius:var(--r);box-shadow:0 6px 24px rgba(0,0,0,.18);padding:6px}
+.fnpop input{width:100%;margin-bottom:4px}.fnpop h4{margin:8px 6px 2px;font-size:12px;font-weight:500;color:var(--mut)}
+.fnpop button{display:block;width:100%;text-align:left;white-space:normal;height:auto;border:0;background:none;padding:4px 6px;border-radius:6px;font:inherit;color:inherit;cursor:pointer}
+.fnpop button:hover,.fnpop button:focus{background:var(--accbg)}.fnpop .mono{font-size:13px}.fnpop small{display:block;color:var(--sub)}
 .anstats{grid-template-columns:repeat(auto-fit,minmax(104px,1fr));margin:8px 0;gap:8px}
 .anc{position:relative}.anst{margin:8px 0}.anst td,.anst th{white-space:nowrap}.sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}.ansel{position:absolute;top:8px;bottom:22px;background:var(--accbg);opacity:.55;pointer-events:none;border-left:1px solid var(--acc);border-right:1px solid var(--acc)}
 canvas.antime{cursor:crosshair;touch-action:pan-y}
@@ -614,11 +618,32 @@ function ptT(ratio) {            // IEC 60751 platinum resistance ratio R/R0 -> 
     t -= f / d; }
   return t;
 }
-const AF_EW = {abs:Math.abs, sqrt:Math.sqrt, exp:Math.exp, ln:Math.log, log10:Math.log10, pow:Math.pow, min:Math.min, max:Math.max,
+const AF_EW = {abs:Math.abs, sqrt:Math.sqrt, exp:Math.exp, ln:Math.log, log10:Math.log10, pow:Math.pow,
+  round:(x, n = 0) => Math.round(x * 10 ** n) / 10 ** n,
   pt100:(r, r0 = 100) => ptT(r / r0), pt1000:r => ptT(r / 1000)};
 const nanMean = a => { if (typeof a === "number") return a; let s = 0, n = 0; for (const v of a) if (isFinite(v)) { s += v; n++; } return n ? s / n : NaN; };
+/* reducers over a list of finite numbers (empty: NaN) */
+const RED = {
+  avg: a => { if (!a.length) return NaN; let s = 0; for (const v of a) s += v; return s / a.length; },
+  sum: a => { if (!a.length) return NaN; let s = 0; for (const v of a) s += v; return s; },
+  min: a => { let m = NaN; for (const v of a) if (!(v >= m)) m = v; return m; },
+  max: a => { let m = NaN; for (const v of a) if (!(v <= m)) m = v; return m; },
+  spread: a => a.length ? RED.max(a) - RED.min(a) : NaN,
+  std: a => { if (a.length < 2) return NaN; const m = RED.avg(a); let s = 0; for (const v of a) s += (v - m) ** 2; return Math.sqrt(s / (a.length - 1)); },
+  median: a => { if (!a.length) return NaN; const b = Float64Array.from(a).sort(), h = b.length >> 1; return b.length % 2 ? b[h] : (b[h - 1] + b[h]) / 2; }
+};
+/* avg(a, b, …): across the arguments at each point, skipping missing values;
+   avg(x) with one argument: over the whole interval */
+const across = red => (...args) => {
+  if (!args.length) return NaN;
+  if (args.length === 1) { const x = args[0]; return typeof x === "number" ? x : red(Array.prototype.filter.call(x, isFinite)); }
+  const fin = []; return ew((...v) => { fin.length = 0; for (const z of v) if (isFinite(z)) fin.push(z); return red(fin); }, args);
+};
 const AF_SER = {
-  mean: x => nanMean(x),
+  avg: across(RED.avg), mean: across(RED.avg), sum: across(RED.sum), min: across(RED.min), max: across(RED.max),
+  spread: across(RED.spread), std: across(RED.std), median: across(RED.median),
+  diff: x => { if (typeof x === "number") return 0; const o = new Float64Array(x.length).fill(NaN); for (let i = 1; i < x.length; i++) o[i] = x[i] - x[i - 1]; return o; },
+  deriv: x => x, detrend: x => x,   // evaluated in anEval, which has the times
   ppm: (x, ref) => ew((v, r) => (v / r - 1) * 1e6, [x, ref === undefined ? nanMean(x) : ref]),
   ma: (x, n) => { if (typeof x === "number") return x; n = Math.max(1, Math.round(typeof n === "number" ? n : 10));
     const o = new Float64Array(x.length); let s = 0, c = 0;
@@ -626,6 +651,30 @@ const AF_SER = {
     return o; },
   lag: x => x                       // evaluated in anEval, which has the times
 };
+/* the functions, for the picker and the help: [group, name, arguments, what it does] */
+const AN_FUNCS = [
+  ["Across several values, point by point (one argument: over the whole interval)", "avg", "a, b, …", "average; skips missing values. avg(x): the interval's average (also mean)"],
+  ["", "sum", "a, b, …", "sum. sum(x): the interval's total"],
+  ["", "min", "a, b, …", "smallest. min(x): the interval's lowest"],
+  ["", "max", "a, b, …", "largest. max(x): the interval's highest"],
+  ["", "spread", "a, b, …", "largest minus smallest, e.g. the temperature difference across sensors. spread(x): peak to peak"],
+  ["", "std", "a, b, …", "standard deviation. std(x): the interval's"],
+  ["", "median", "a, b, …", "median; with 4 sensors, the mean of the middle two"],
+  ["Relative to the interval", "ppm", "x", "deviation from the interval's mean in ppm; ppm(x, 10) from 10"],
+  ["", "detrend", "x", "x minus its straight-line fit over time: what's left after the drift"],
+  ["Over time", "ma", "x, 60", "moving average over 60 points"],
+  ["", "lag", "x, 600", "the value 600 s earlier (a thermal lag, say)"],
+  ["", "diff", "x", "change from the previous point"],
+  ["", "deriv", "x, 3600", "rate of change per second; deriv(x, 3600) per hour"],
+  ["Value by value", "pt100", "r", "°C from a Pt100's resistance (IEC 60751); pt100(r, r0) for another R0"],
+  ["", "pt1000", "r", "°C from a Pt1000's resistance"],
+  ["", "round", "x, 2", "rounded to 2 decimals"],
+  ["", "abs", "x", "absolute value"],
+  ["", "sqrt", "x", "square root"],
+  ["", "pow", "x, 2", "x to the power 2 (or x ^ 2)"],
+  ["", "exp", "x", "e to the x"],
+  ["", "ln", "x", "natural logarithm"],
+  ["", "log10", "x", "base-10 logarithm"]];
 function ew(f, args) {
   const arr = args.find(a => typeof a !== "number");
   if (!arr) return f(...args);
@@ -694,6 +743,15 @@ function anEval(node, env) {
     case "f": { const args = node[2].map(a => anEval(a, env));
       if (node[1] === "lag") { const [x, sh = 0] = args; if (typeof x === "number") return x;
         return anInterp(env.t, x, env.t.map(v => v - sh), medianStep(env.t) * 5); }
+      if (node[1] === "deriv") { const [x, per = 1] = args, t = env.t; if (typeof x === "number") return 0;
+        const o = new Float64Array(x.length).fill(NaN), gap = medianStep(t) * 5;
+        for (let i = 0; i < x.length; i++) { const a = i > 0 && t[i] - t[i - 1] <= gap ? i - 1 : i, b = i < x.length - 1 && t[i + 1] - t[i] <= gap ? i + 1 : i;
+          if (b > a) o[i] = (x[b] - x[a]) / (t[b] - t[a]) * per; }
+        return o; }
+      if (node[1] === "detrend") { const [x] = args, t = env.t; if (typeof x === "number") return 0;
+        const xs = [], ys = []; for (let i = 0; i < x.length; i++) if (isFinite(x[i])) { xs.push(t[i] - t[0]); ys.push(x[i]); }
+        const f = lineFit(xs, ys); if (!(f.n >= 3 && isFinite(f.b))) return x;
+        return ew((v, tt) => v - (f.a + f.b * (tt - t[0])), [x, t]); }
       return AF_SER[node[1]] ? AF_SER[node[1]](...args) : ew(AF_EW[node[1]], args); }
   }
 }
@@ -840,7 +898,8 @@ function anPanels() {
   const el = $("#an-plots"); if (!el) return;
   el.innerHTML = AN.traces.map((tr, i) => `<div class="anp"><div class="bar">
       <input class="mono" id="an-f-${i}" value="${esc(tr.f)}" list="an-cols" spellcheck="false" aria-label="Formula of plot ${i + 1}" style="flex:1;min-width:160px" onchange="anSetF(${i},this.value)" onkeydown="if(event.key==='Enter')this.blur()">
-      ${tr.kind === "xy" ? `<span class="mut">against</span><input class="mono" id="an-xf-${i}" value="${esc(tr.x || "")}" placeholder="x formula, e.g. pt100(room.k2000)" list="an-cols" spellcheck="false" aria-label="X formula of plot ${i + 1}" style="flex:1;min-width:140px" onchange="anSetX(${i},this.value)" onkeydown="if(event.key==='Enter')this.blur()">` : ""}
+      <button class="sm" onclick="anPick(this,'an-f-${i}')" title="Insert a column or a function" aria-label="Insert a column or function into the formula of plot ${i + 1}">ƒ</button>
+      ${tr.kind === "xy" ? `<span class="mut">against</span><input class="mono" id="an-xf-${i}" value="${esc(tr.x || "")}" placeholder="x formula, e.g. pt100(room.k2000)" list="an-cols" spellcheck="false" aria-label="X formula of plot ${i + 1}" style="flex:1;min-width:140px" onchange="anSetX(${i},this.value)" onkeydown="if(event.key==='Enter')this.blur()"><button class="sm" onclick="anPick(this,'an-xf-${i}')" title="Insert a column or a function" aria-label="Insert into the x formula of plot ${i + 1}">ƒ</button>` : ""}
       <select aria-label="Kind of plot ${i + 1}" onchange="anSetKind(${i},this.value)">${AN_KINDS.map(([k, t]) => `<option value="${k}" ${k === tr.kind ? "selected" : ""}>${t}</option>`).join("")}</select>
       <button class="sm" onclick="anDel(${i})" aria-label="Remove plot ${i + 1}" title="Remove this plot">✕</button></div>
       <div class="err" id="an-e-${i}"></div>
@@ -849,6 +908,36 @@ function anPanels() {
     || '<div class="mut" style="margin:10px 0">No plots. Add one below.</div>';
   const ref = c => /^[A-Za-z_]\w*$/.test(c) ? c : `[${c}]`;
   $("#an-cols").innerHTML = [...AN.cols.map(ref), ...AN.sources.flatMap(s => (AN.srcCols[s.name] || []).map(c => `${s.name}.${ref(c)}`))].map(c => `<option value="${esc(c)}">`).join("");
+}
+/* picker: the columns, other data and functions, inserted at the cursor of a formula field */
+function anPick(btn, id) {
+  const old = $("#fnpop"); if (old) { old.remove(); if (old.dataset.for === id) return; }
+  const inp = $("#" + id); if (!inp) return;
+  const ref = c => /^[A-Za-z_]\w*$/.test(c) ? c : `[${c}]`;
+  const item = (ins, label, sub, fn) => `<button data-ins="${esc(ins)}" data-fn="${fn ? 1 : ""}" data-q="${esc((label + " " + (sub || "")).toLowerCase())}"><span class="mono">${esc(label)}</span>${sub ? `<small>${esc(sub)}</small>` : ""}</button>`;
+  let h = `<input placeholder="Search" aria-label="Search columns and functions">`;
+  if (AN.cols.length) h += `<h4>This run's columns</h4>` + AN.cols.map(c => item(ref(c), ref(c))).join("");
+  for (const sr of AN.sources) { const cs = AN.srcCols[sr.name] || []; if (cs.length) h += `<h4>Other data: ${esc(sr.name)} (${esc(anSrcLabel(sr))})</h4>` + cs.map(c => item(`${sr.name}.${ref(c)}`, `${sr.name}.${ref(c)}`)).join(""); }
+  h += item("t", "t", "seconds since the start of the interval");
+  for (const [g, n, a, d] of AN_FUNCS) h += (g ? `<h4>${esc(g)}</h4>` : "") + item(n, `${n}(${a})`, d, true);
+  const pop = document.createElement("div"); pop.id = "fnpop"; pop.className = "fnpop"; pop.dataset.for = id; pop.innerHTML = h;
+  document.body.append(pop);
+  const r = btn.getBoundingClientRect(), w = pop.offsetWidth;
+  pop.style.left = Math.max(8, Math.min(r.right - w, innerWidth - w - 8) + scrollX) + "px"; pop.style.top = (r.bottom + 4 + scrollY) + "px";
+  const sel = [inp.selectionStart ?? inp.value.length, inp.selectionEnd ?? inp.value.length];
+  const q = pop.querySelector("input"); q.focus();
+  q.oninput = () => { const v = q.value.trim().toLowerCase();
+    pop.querySelectorAll("button").forEach(b => b.classList.toggle("hide", !!v && !b.dataset.q.includes(v)));
+    pop.querySelectorAll("h4").forEach(h4 => { let e = h4.nextElementSibling, any = false; while (e && e.tagName === "BUTTON") { any = any || !e.classList.contains("hide"); e = e.nextElementSibling; } h4.classList.toggle("hide", !any); }); };
+  q.onkeydown = e => { if (e.key === "Enter") { const b = [...pop.querySelectorAll("button")].find(b => !b.classList.contains("hide")); if (b) b.click(); }
+    if (e.key === "ArrowDown") { e.preventDefault(); const b = [...pop.querySelectorAll("button")].find(b => !b.classList.contains("hide")); if (b) b.focus(); } };
+  pop.onkeydown = e => { if (e.key === "Escape") { pop.remove(); inp.focus(); } };
+  pop.onclick = e => { const b = e.target.closest("button"); if (!b) return;
+    const v = inp.value, [s0, s1] = sel, mid = v.slice(s0, s1);
+    const ins = b.dataset.fn ? `${b.dataset.ins}(${mid})` : b.dataset.ins;
+    inp.value = v.slice(0, s0) + ins + v.slice(s1); pop.remove(); inp.focus();
+    const c = b.dataset.fn && !mid ? s0 + b.dataset.ins.length + 1 : s0 + ins.length; inp.setSelectionRange(c, c); };
+  setTimeout(() => document.addEventListener("pointerdown", function off(e) { if (!pop.contains(e.target) && e.target !== btn) { pop.remove(); document.removeEventListener("pointerdown", off); } }), 0);
 }
 function anSetF(i, f) {
   const before = anNeeded().join("\u0001");
@@ -1185,12 +1274,12 @@ const AN_HELP = `<b>Formulas</b> use the run's columns by name (a name with odd 
   <tr><td class="mono">hp3456a - hp3456</td><td>difference between two readings taken at the same time</td></tr>
   <tr><td class="mono">hp3456 / 0.1</td><td>current through a 0.1 Ω shunt, from its voltage</td></tr>
   <tr><td class="mono">pt100(k2000)</td><td>°C from a Pt100's resistance (IEC 60751; <span class="mono">pt1000(r)</span>, or <span class="mono">pt100(r, r0)</span> for another R0)</td></tr>
-  <tr><td class="mono">ppm(hp3456)</td><td>deviation from the interval's mean in ppm; <span class="mono">ppm(x, 10)</span> from 10</td></tr>
-  <tr><td class="mono">ma(hp3456, 60)</td><td>moving average over 60 points</td></tr>
   <tr><td class="mono">x - mean(x)</td><td><span class="mono">mean(x)</span> is the interval's mean; <span class="mono">t</span> is seconds since the interval's start</td></tr>
-  <tr><td class="mono">lag(room.k2000, 600)</td><td>the value 600 s earlier (a thermal lag, say)</td></tr>
   <tr><td class="mono">room.k2000</td><td>a column of other data (<b>Add data</b>: another job, a past run or an imported CSV file), lined up with this run</td></tr>
-  <tr><td class="mono">abs sqrt exp ln log10 pow min max</td><td>the usual functions, value by value</td></tr></tbody></table></div>
+  <tr><td class="mono">avg(temps.t1, temps.t2, temps.t3, temps.t4)</td><td>the average of four sensors at each point; <span class="mono">spread(…)</span> the difference between the warmest and coldest</td></tr></tbody></table></div>
+  <div style="margin-top:6px"><b>Functions</b> (the <b>ƒ</b> button next to a formula lists them, with the columns, and inserts one at the cursor; around the selected text if any):</div>
+  <div class="tw"><table><tbody>${AN_FUNCS.map(([g, n, a, d]) => (g ? `<tr><td colspan="2" class="mut" style="padding-top:8px">${g}</td></tr>` : "") +
+    `<tr><td class="mono">${n}(${a})</td><td>${d}</td></tr>`).join("")}</tbody></table></div>
   <div style="margin-top:6px"><b>Interval:</b> drag across a time series to zoom in; Back returns to the previous one. Long intervals come as means of a few consecutive readings
   (shown next to the interval), which keeps the Allan deviation right from that averaging time up. Plots and formulas are remembered per job in this browser.</div>
   <div style="margin-top:6px"><b>Spectrum (ASD):</b> amplitude spectral density in the formula's unit per √Hz (V/√Hz for volts), by Welch's method: Hann window, 50 % overlap,

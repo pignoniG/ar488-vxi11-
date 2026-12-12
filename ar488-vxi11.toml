@@ -40,7 +40,7 @@ description = "Keithley 2000 (RS-232, Prolific cable)"
 
 [[serial]]
 name = "temps"
-port = "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0"
+port = "/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.4.1:1.0-port0"   # USB socket 1.4.1: the box has no serial number and shares its by-id name with gpib2's CH340
 baud = 9600
 mode = "listen"         # prints t1=+18.25 ... t4=... by itself, one line per 1.1 s
 description = "4x DS18B20 temperature sensors"
