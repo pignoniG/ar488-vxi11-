@@ -33,6 +33,7 @@ TCPIP::<pi-ip>::k2000::INSTR         # any instrument by an alias set on the web
 | `tests/security_selftest.py` | login lockout, Host/Origin checks, login-only pages, address allowlist |
 | `tests/logger_selftest.py` | query-logger jobs against a fake instrument: reply numbers into named columns, overflow as empty, resumed runs |
 | `tests/listen_selftest.py` | listen mode for RS-232 devices that send readings by themselves, on a pseudo-terminal |
+| `tests/replug_selftest.py` | unplugged adapters are noticed and reconnected, without hardware |
 | `tests/series_selftest.py` | the results plots' data: columns, intervals, block means, growing and rewritten files |
 | `tests/srq_selftest.py` | SRQ events with a simulated bus: interrupt channel, autopoll status byte, several links |
 | `docs/firmware.md` | AR488 firmware: the patches, build, flash, restore, adapter details |
@@ -123,7 +124,8 @@ web page (Settings → Add an RS-232 instrument). There, *Find settings* tries
   that socket. These ports are never probed for
   AR488 adapters (probing sends `++ver` at 500000/115200 baud, which an
   instrument would log as framing errors).
-* The port stays open; unplug/replug recovers on the next access.
+* The port stays open. An unplugged adapter (GPIB or RS-232) is noticed within
+  about 2 s, shown as not connected, and reconnected by itself once it's back.
 * Measured on the Keithley 2000 at 19200 baud: `:FETCH?` 24 ms, `*IDN?`
   about 50 ms. Binary replies containing CR or LF bytes would be split, since
   replies are lines.

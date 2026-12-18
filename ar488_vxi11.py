@@ -168,6 +168,15 @@ def locate(name):
         return hit
 
 
+def port_gone(ser):
+    """True if the open port's device no longer exists: the adapter was unplugged,
+    and what is plugged in now (even the same adapter) is a new device."""
+    try:
+        return ser is not None and os.fstat(ser.fileno()).st_nlink == 0
+    except (OSError, ValueError, serial.SerialException):
+        return True
+
+
 class ReadTimeout(Exception):
     pass
 
@@ -293,6 +302,9 @@ class AR488Adapter:
             self._real = None
 
     def _ensure_open(self):
+        if port_gone(self.ser):
+            log.warning("%s: adapter was unplugged, reconnecting", self.name)
+            self.close()
         if self.ser is None:
             try:
                 self.open()
@@ -692,6 +704,9 @@ class SerialInstrument:
     def _run(self, fn, *args):
         with self.lock:
             try:
+                if port_gone(self.ser):
+                    log.warning("%s: port was unplugged, reconnecting", self.name)
+                    self.close()
                 if self.ser is None:
                     self.open()
                 return fn(*args)
@@ -1248,6 +1263,55 @@ def srq_waiting(key):
     """Links with SRQ enabled for this instrument (web page)."""
     w = SRQ_WATCHERS.get(key.split(",")[0])
     return w.waiting(key) if w else 0
+
+
+class PortWatcher(threading.Thread):
+    """Notices unplugged adapters and reconnects them once they're back, so the
+    first command after a replug works and the status is true."""
+    CHECK_S = 2.0
+    DELAYS = (3, 5, 10, 20, 30, 60)     # s before each attempt; the last one repeats
+
+    def __init__(self):
+        super().__init__(daemon=True, name="port-watcher")
+        self.lost = {}                  # device -> [attempts, time of the next one]
+
+    def check(self):
+        devs = [*ADAPTERS.values(), *(s for s in list(SERIALS.values()) if s.mode != "listen")]
+        # close every dead port first: a new device can get a dead one's name, which
+        # would otherwise still count as in use
+        for d in devs:
+            if port_gone(d.ser) and d.lock.acquire(blocking=False):
+                try:
+                    if port_gone(d.ser):
+                        log.warning("%s: unplugged", d.name)
+                        d.last_error = f"{time.strftime('%Y-%m-%d %H:%M:%S')} unplugged"
+                        d.close()
+                        self.lost[d] = [0, time.monotonic() + self.DELAYS[0]]
+                finally:
+                    d.lock.release()
+        for d, st in list(self.lost.items()):
+            if d.ser is not None or d not in devs:
+                del self.lost[d]
+            elif time.monotonic() >= st[1] and d.lock.acquire(blocking=False):
+                try:
+                    if d.ser is None:
+                        d.open()
+                    del self.lost[d]
+                except Exception as e:  # noqa: BLE001  not back yet
+                    st[0] += 1
+                    if st[0] == 1:
+                        log.warning("%s: can't reconnect yet: %s (still trying)", d.name, e)
+                    st[1] = time.monotonic() + self.DELAYS[min(st[0], len(self.DELAYS) - 1)]
+                finally:
+                    d.lock.release()
+
+    def run(self):
+        while True:
+            time.sleep(self.CHECK_S)
+            try:
+                self.check()
+            except Exception:           # noqa: BLE001
+                log.exception("port watcher")
 
 
 class GpibDevice(Vxi11.InstrumentDevice):
@@ -1823,6 +1887,7 @@ def main():
         return 1
 
     IS.Vxi11Server._device_registry = GatewayRegistry()
+    PortWatcher().start()
     server = Vxi11.InstrumentServer(GatewayInfoDevice)
     server.listen()
     log.info("VXI-11 gateway up: %s", ", ".join(
